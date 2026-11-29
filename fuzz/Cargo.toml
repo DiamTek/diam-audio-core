@@ -1,0 +1,23 @@
+[package]
+name = "diam-audio-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+diam-audio-codec = { path = "../crates/diam-audio-codec" }
+diam-audio-core = { path = "../crates/diam-audio-core" }
+diam-audio-ffi = { path = "../crates/diam-audio-ffi" }
+
+[[bin]]
+name = "fuzz_decode_packet"
+path = "fuzz_targets/fuzz_decode_packet.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,11 @@
+# Antigravity Persistent Rules — diam-audio-core
+- Mission: Demand Precision, Deliver Excellence.
+- License: LGPL-3.0 on all crates and headers.
+- Never add C/C++ dependencies, build.rs C compilation, or unapproved crates.
+- Never allocate heap memory, lock mutexes, or perform I/O inside `process_encode` or `process_decode`.
+- Every `extern "C"` function must be wrapped in `std::panic::catch_unwind`.
+- Never advance past a verification gate in `docs/CONTRIBUTING.md` / `docs/ARCHITECTURE.md` until its exact `cargo test` gate exits with status `0`.
+- All text files must NOT end with a trailing newline (no empty line at EOF).
+- Never use emojis anywhere in code, comments, CLI output, or documentation.
+- Keep documentation concise and technical; never write bloated, repetitive, or "slopified" markdown.
+- Never reference internal milestone numbers or scaffolding phases in documentation or code comments.

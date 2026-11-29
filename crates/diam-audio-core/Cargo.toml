@@ -1,0 +1,37 @@
+[package]
+name = "diam-audio-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+diam-audio-codec = { path = "../diam-audio-codec" }
+zeroize.workspace = true
+libm.workspace = true
+rustfft.workspace = true
+realfft.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[dev-dependencies]
+bytemuck.workspace = true
+hound.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "rt_jitter_bench"
+path = "../../benches/rt_jitter_bench.rs"
+harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

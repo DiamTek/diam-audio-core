@@ -1,0 +1,25 @@
+[package]
+name = "diam-audio-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+io-aaudio = []
+io-wasapi = []
+io-pipewire = []
+
+[dependencies]
+diam-audio-core = { path = "../diam-audio-core" }
+zeroize.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

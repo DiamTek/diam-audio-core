@@ -1,0 +1,23 @@
+[package]
+name = "diam-audio-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "diamaudio"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+android-jni = []
+io-aaudio = ["dep:diam-audio-io", "diam-audio-io/io-aaudio"]
+
+[dependencies]
+diam-audio-core = { path = "../diam-audio-core" }
+diam-audio-codec = { path = "../diam-audio-codec" }
+diam-audio-io = { path = "../diam-audio-io", optional = true }
+zeroize.workspace = true

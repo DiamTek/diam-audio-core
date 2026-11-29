@@ -1,0 +1,22 @@
+[package]
+name = "diam-audio-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "diam-audio"
+path = "src/main.rs"
+
+[dependencies]
+diam-audio-core = { path = "../diam-audio-core" }
+diam-audio-codec = { path = "../diam-audio-codec" }
+diam-audio-ffi = { path = "../diam-audio-ffi" }
+diam-audio-io = { path = "../diam-audio-io", features = ["io-aaudio", "io-wasapi", "io-pipewire"] }
+clap.workspace = true
+hound.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,48 @@
+name: DiamTek CI & Real-Time Verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+          targets: aarch64-linux-android, wasm32-unknown-unknown
+      - name: Run Clippy Across Workspace & Features
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Run Core, Codec, FFI, IO & CLI Release Tests
+        run: cargo test --workspace --release --locked
+      - name: Run RFC 6716 Conformance Suite
+        run: cargo test -p diam-audio-codec --test rfc6716_conformance --release --locked
+      - name: Run Optional OS Audio IO & Android JNI Feature Tests
+        run: |
+          cargo test -p diam-audio-ffi --features android-jni --release --locked
+          cargo test -p diam-audio-io --all-features --release --locked
+      - name: Run Zero-Allocation & Privacy Invariant Gates
+        run: cargo test -p diam-audio-core --release --locked --test zero_alloc_and_privacy_invariants
+      - name: Verify Multi-Target Cross-Compilation (Android ARM64 & Wasm32)
+        run: |
+          cargo check -p diam-audio-ffi --features "android-jni,io-aaudio" --target aarch64-linux-android --locked
+          cargo check -p diam-audio-core -p diam-audio-codec --target wasm32-unknown-unknown --locked
+      - name: Verify Fuzz Target Compiles
+        run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
+      - name: Run Real-Time Jitter Benchmark Smoke Check
+        run: cargo run --release --locked -p diam-audio-cli -- bench --sample-rate 48000 --frame-ms 10 --iterations 10000
+      - name: Verify Benchmark Target Compiles
+        run: cargo bench -p diam-audio-core --no-run --locked
+      - name: Verify Offline NS Trainer Script Format Check
+        run: python3 tools/train_ns_weights.py --verify-format weights/diam_ns_gru_int8.bin || python tools/train_ns_weights.py --verify-format weights/diam_ns_gru_int8.bin
+      - name: Verify Release Workspace Build
+        run: cargo build --release --workspace --locked
