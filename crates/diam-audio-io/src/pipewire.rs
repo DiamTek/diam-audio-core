@@ -470,11 +470,8 @@ mod platform {
                             }
                             AudioDirection::Render => {
                                 let stride = ctx.channels.saturating_mul(size_of::<f32>());
-                                let max_frames = if stride > 0 {
-                                    (data.maxsize as usize) / stride
-                                } else {
-                                    0
-                                };
+                                let max_frames =
+                                    (data.maxsize as usize).checked_div(stride).unwrap_or(0);
                                 let target_frames = if (*pw_buf).requested > 0 {
                                     ((*pw_buf).requested as usize).min(max_frames)
                                 } else {
@@ -1099,15 +1096,15 @@ mod platform {
             if self.running.load(Ordering::Acquire) {
                 let _ = self.stop();
             }
-            if let Some(syms) = &self.syms {
-                if !self.pcm.0.is_null() {
+            if let Some(syms) = &self.syms
+                && !self.pcm.0.is_null()
+            {
                     // SAFETY: Worker is stopped; close the ALSA PCM handle.
                     unsafe {
                         let _ = (syms.close)(self.pcm.0);
                     }
                     self.pcm.0 = null_mut();
                 }
-            }
         }
     }
 

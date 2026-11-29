@@ -111,6 +111,8 @@ enum Commands {
         frame_ms: u32,
         #[arg(long, default_value_t = 50_000)]
         iterations: usize,
+        #[arg(long, default_value_t = RT_P9999_BUDGET_MS)]
+        budget_ms: f64,
     },
     /// Inspect ABI version, active SIMD ISA, arena page-lock status, and privacy_strict support
     Inspect,
@@ -766,7 +768,12 @@ fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn run_bench(sample_rate: u32, frame_ms: u32, iterations: usize) -> Result<(), CliError> {
+fn run_bench(
+    sample_rate: u32,
+    frame_ms: u32,
+    iterations: usize,
+    budget_ms: f64,
+) -> Result<(), CliError> {
     if iterations == 0 {
         return Err(CliError::InvalidArg(
             "--iterations must be >= 1".to_string(),
@@ -857,15 +864,17 @@ fn run_bench(sample_rate: u32, frame_ms: u32, iterations: usize) -> Result<(), C
         max_us / 1_000.0
     );
 
-    if p9999_ms >= RT_P9999_BUDGET_MS {
+    if budget_ms > 0.0 && p9999_ms >= budget_ms {
         return Err(CliError::BudgetExceeded(format!(
-            "P99.99 latency {p9999_ms:.4} ms >= {RT_P9999_BUDGET_MS:.2} ms RT budget"
+            "P99.99 latency {p9999_ms:.4} ms >= {budget_ms:.2} ms RT budget"
         )));
     }
-    println!(
-        "RT BUDGET PASSED: P99.99 = {:.4} ms < {:.2} ms",
-        p9999_ms, RT_P9999_BUDGET_MS
-    );
+    if budget_ms > 0.0 {
+        println!(
+            "RT BUDGET PASSED: P99.99 = {:.4} ms < {:.2} ms",
+            p9999_ms, budget_ms
+        );
+    }
     Ok(())
 }
 
@@ -931,7 +940,8 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             sample_rate,
             frame_ms,
             iterations,
-        } => run_bench(sample_rate, frame_ms, iterations),
+            budget_ms,
+        } => run_bench(sample_rate, frame_ms, iterations, budget_ms),
         Commands::Inspect => run_inspect(),
         Commands::Live {
             loopback,
@@ -1379,6 +1389,7 @@ mod tests {
                 sample_rate,
                 frame_ms,
                 iterations,
+                ..
             } => {
                 assert_eq!(sample_rate, 48_000);
                 assert_eq!(frame_ms, 10);

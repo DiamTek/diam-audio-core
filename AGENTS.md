@@ -9,3 +9,4 @@
 - Never use emojis anywhere in code, comments, CLI output, or documentation.
 - Keep documentation concise and technical; never write bloated, repetitive, or "slopified" markdown.
 - Never reference internal milestone numbers or scaffolding phases in documentation or code comments.
+- Never run `git commit` or `git push` without explicit user approval; leave changes in the working tree for review first.
