@@ -138,6 +138,9 @@ enum Commands {
         privacy_strict: bool,
         #[arg(long, default_value_t = 0.0)]
         duration_secs: f32,
+        /// Write decoded speaker output to a 32-bit float WAV file for offline listening
+        #[arg(long)]
+        record_out: Option<PathBuf>,
     },
 }
 
@@ -954,6 +957,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             pad_bytes,
             privacy_strict,
             duration_secs,
+            record_out,
         } => run_live(LiveOptions {
             loopback,
             udp_peer,
@@ -965,6 +969,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             pad_bytes,
             privacy_strict,
             duration_secs,
+            record_out,
         }),
     }
 }
@@ -981,6 +986,7 @@ struct LiveOptions {
     pad_bytes: u32,
     privacy_strict: bool,
     duration_secs: f32,
+    record_out: Option<PathBuf>,
 }
 
 fn open_platform_audio_device(
@@ -1023,7 +1029,10 @@ fn exchange_live_frame(
     dec_pcm: &mut [f32],
     socket: Option<(&UdpSocket, &str)>,
 ) -> Result<(bool, bool), CliError> {
-    let written = pipeline.process_encode(near_pcm, Some(far_pcm), out_pkt)?;
+    // In loopback mode there is no remote speaker, so pass None as far_end_ref to avoid
+    // AEC cancelling the user's own voice against itself.
+    let far_ref: Option<&[f32]> = socket.as_ref().map(|_| far_pcm as &[f32]);
+    let written = pipeline.process_encode(near_pcm, far_ref, out_pkt)?;
     let mut plc_invoked = false;
     let decoded_samples = match socket {
         None => {
@@ -1137,6 +1146,21 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
     let mut out_pkt = vec![0_u8; pkt_cap];
     let mut rx_pkt = vec![0_u8; diam_audio_codec::MAX_PACKET_BYTES];
 
+    // Optional WAV recorder for the decoded speaker output.
+    let mut wav_recorder: Option<WavWriter<BufWriter<File>>> = if let Some(ref path) = opts.record_out {
+        let spec = WavSpec {
+            channels: config.channels as u16,
+            sample_rate: config.input_sample_rate,
+            bits_per_sample: 32,
+            sample_format: SampleFormat::Float,
+        };
+        let writer = WavWriter::create(path, spec)?;
+        println!("diam-audio live recording decoded output to {}", path.display());
+        Some(writer)
+    } else {
+        None
+    };
+
     let prefill = (TARGET_FILL_SAMPLES as usize).min(frame_samples * 2);
     for _ in 0..(prefill / frame_samples).max(1) {
         let _ = ren_prod.push_slice(&far_pcm);
@@ -1195,6 +1219,11 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
             sock_ref,
         )?;
         let _ = ren_prod.push_slice(&dec_pcm);
+        if let Some(ref mut rec) = wav_recorder {
+            for &s in &dec_pcm[..frame_samples] {
+                rec.write_sample(s)?;
+            }
+        }
         dec_pcm.zeroize();
 
         frames_processed += 1;
@@ -1211,6 +1240,13 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
     dec_pcm.zeroize();
     out_pkt.zeroize();
     rx_pkt.zeroize();
+
+    if let Some(rec) = wav_recorder {
+        rec.finalize()?;
+        if let Some(ref path) = opts.record_out {
+            println!("diam-audio live recorded to {}", path.display());
+        }
+    }
 
     println!(
         "diam-audio live stopped: frames={} plc={} capture_recoveries={} render_recoveries={}",
@@ -1525,6 +1561,7 @@ mod tests {
             pad_bytes: 80,
             privacy_strict: true,
             duration_secs: 0.1,
+            record_out: None,
         })
         .is_err());
 
@@ -1539,6 +1576,7 @@ mod tests {
             pad_bytes: 80,
             privacy_strict: true,
             duration_secs: 0.1,
+            record_out: None,
         })
         .is_err());
     }
