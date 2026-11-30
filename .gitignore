@@ -1,4 +1,6 @@
 /target/
+/dist/
+/data/
 __pycache__/
 *.py[cod]
 .venv/

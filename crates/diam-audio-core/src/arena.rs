@@ -1,10 +1,10 @@
 #![allow(unsafe_code)]
 
-use alloc::alloc::{alloc_zeroed, dealloc, Layout};
+use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 use core::mem::size_of;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{Ordering, compiler_fence};
 use zeroize::Zeroize;
 
 use crate::Error;
@@ -29,6 +29,7 @@ pub struct ArenaPool {
     len: usize,
     offset: usize,
     mlock_degraded: bool,
+    drop_audit_non_zero: Option<alloc::sync::Arc<core::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     pre_dealloc_hook: Option<PreDeallocHook>,
 }
@@ -68,20 +69,27 @@ impl ArenaPool {
             len: ARENA_BYTES,
             offset: 0,
             mlock_degraded,
+            drop_audit_non_zero: None,
             #[cfg(test)]
             pre_dealloc_hook: None,
         })
     }
 
     fn try_lock_pages(ptr: *mut u8, len: usize) -> bool {
-        #[cfg(unix)]
+        #[cfg(miri)]
+        {
+            let _ = (ptr, len);
+            return true;
+        }
+
+        #[cfg(all(unix, not(miri)))]
         {
             // SAFETY: `ptr` points to a valid live allocation of `len` bytes.
             let rc = unsafe { libc::mlock(ptr as *const libc::c_void, len) };
             rc != 0
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, not(miri)))]
         {
             // SAFETY: `ptr` points to a valid live allocation of `len` bytes.
             // `VirtualLock` returns 0 on failure and non-zero on success.
@@ -102,7 +110,13 @@ impl ArenaPool {
     }
 
     fn unlock_pages(ptr: *mut u8, len: usize) {
-        #[cfg(unix)]
+        #[cfg(miri)]
+        {
+            let _ = (ptr, len);
+            return;
+        }
+
+        #[cfg(all(unix, not(miri)))]
         {
             // SAFETY: `ptr` was previously locked by `libc::mlock` for `len` bytes.
             unsafe {
@@ -110,7 +124,7 @@ impl ArenaPool {
             }
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, not(miri)))]
         {
             // SAFETY: `ptr` was previously locked by `VirtualLock` for `len` bytes.
             unsafe {
@@ -155,7 +169,9 @@ impl ArenaPool {
     /// the arena's unallocated tail. Automatically zeroized on [`ScratchSlot::drop`].
     pub fn alloc_f32_slot(&mut self, len: usize) -> Result<ScratchSlot<'_>, Error> {
         let start = align_up(self.offset, CACHE_LINE_SIZE);
-        let bytes = len.checked_mul(size_of::<f32>()).ok_or(Error::AllocFailed)?;
+        let bytes = len
+            .checked_mul(size_of::<f32>())
+            .ok_or(Error::AllocFailed)?;
         let end = start.checked_add(bytes).ok_or(Error::AllocFailed)?;
         if end > self.len {
             return Err(Error::AllocFailed);
@@ -220,6 +236,67 @@ impl ArenaPool {
         }
     }
 
+    /// Permanently carves out a 64-byte-aligned persistent `f32` buffer of `len` elements
+    /// from the arena for zero-allocation FIR delay lines and DSP scratchpads.
+    pub fn alloc_f32_region(&mut self, len: usize) -> Result<ArenaF32Slice, Error> {
+        let ptr = self.alloc_ring_region(len)?;
+        #[cfg(not(loom))]
+        {
+            Ok(ArenaF32Slice { ptr, len })
+        }
+        #[cfg(loom)]
+        {
+            let _ = ptr;
+            Ok(ArenaF32Slice {
+                buf: alloc::vec![0.0_f32; len].into_boxed_slice(),
+            })
+        }
+    }
+
+    /// Permanently carves out `num_slots` cache-line-aligned packet byte slots of
+    /// `slot_stride_bytes` bytes each from the arena for zero-allocation jitter buffering.
+    pub fn alloc_byte_slots(
+        &mut self,
+        num_slots: usize,
+        slot_stride_bytes: usize,
+    ) -> Result<ArenaByteSlots, Error> {
+        if num_slots == 0 || slot_stride_bytes == 0 {
+            return Err(Error::InvalidArg);
+        }
+        let aligned_stride = align_up(slot_stride_bytes, CACHE_LINE_SIZE);
+        let total_bytes = num_slots
+            .checked_mul(aligned_stride)
+            .ok_or(Error::AllocFailed)?;
+        let start = align_up(self.offset, CACHE_LINE_SIZE);
+        let end = start.checked_add(total_bytes).ok_or(Error::AllocFailed)?;
+        if end > self.len {
+            return Err(Error::AllocFailed);
+        }
+        self.offset = align_up(end, CACHE_LINE_SIZE).min(self.len);
+
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `start..end` is exclusively reserved within `self.base[0..self.len]`.
+            unsafe {
+                let ptr = self.base.as_ptr().add(start);
+                core::slice::from_raw_parts_mut(ptr, total_bytes).fill(0_u8);
+                Ok(ArenaByteSlots {
+                    ptr,
+                    num_slots,
+                    stride: aligned_stride,
+                })
+            }
+        }
+        #[cfg(loom)]
+        {
+            Ok(ArenaByteSlots {
+                buf: alloc::vec![0_u8; total_bytes].into_boxed_slice(),
+                num_slots,
+                stride: aligned_stride,
+            })
+        }
+    }
+
     /// Volatile-zeroizes the entire 256 KiB arena region.
     fn volatile_zeroize_all(&mut self) {
         let ptr = self.base.as_ptr();
@@ -233,6 +310,24 @@ impl ArenaPool {
             }
         }
         compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Registers an atomic counter that receives the count of non-zero bytes remaining
+    /// in the 256 KiB arena right after `Drop` volatile-zeroizes all pages.
+    #[doc(hidden)]
+    pub fn set_drop_audit_counter(
+        &mut self,
+        counter: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    ) {
+        self.drop_audit_non_zero = Some(counter);
+    }
+
+    /// Counts non-zero bytes currently resident in the 256 KiB arena backing buffer.
+    #[doc(hidden)]
+    pub fn count_non_zero_bytes(&self) -> usize {
+        // SAFETY: `self.base` is exclusively owned for `self.len` bytes with `&self`.
+        let bytes = unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) };
+        bytes.iter().filter(|&&b| b != 0).count()
     }
 
     /// Returns a raw mutable byte slice of the entire arena for testing only.
@@ -254,6 +349,13 @@ impl ArenaPool {
 impl Drop for ArenaPool {
     fn drop(&mut self) {
         self.volatile_zeroize_all();
+
+        if let Some(counter) = self.drop_audit_non_zero.take() {
+            // SAFETY: `self.base` is still allocated and volatile-zeroized before unlock/dealloc.
+            let view = unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) };
+            let dirty = view.iter().filter(|&&b| b != 0x00).count();
+            counter.store(dirty, core::sync::atomic::Ordering::SeqCst);
+        }
 
         #[cfg(test)]
         if let Some(hook) = self.pre_dealloc_hook.take() {
@@ -429,7 +531,9 @@ pub fn ring_read_f32(storage: &RingStorage, index: usize) -> f32 {
 /// Copies `src` into `storage[offset..offset + src.len()]` (bounds-checked).
 #[inline]
 pub fn ring_write_slice(storage: &RingStorage, offset: usize, src: &[f32]) {
-    let end = offset.checked_add(src.len()).expect("ring_write_slice overflow");
+    let end = offset
+        .checked_add(src.len())
+        .expect("ring_write_slice overflow");
     assert!(end <= storage.len(), "ring_write_slice out of bounds");
     if src.is_empty() {
         return;
@@ -453,7 +557,9 @@ pub fn ring_write_slice(storage: &RingStorage, offset: usize, src: &[f32]) {
 /// scrubs the consumed ring slots (bounds-checked).
 #[inline]
 pub fn ring_read_slice(storage: &RingStorage, offset: usize, dst: &mut [f32]) {
-    let end = offset.checked_add(dst.len()).expect("ring_read_slice overflow");
+    let end = offset
+        .checked_add(dst.len())
+        .expect("ring_read_slice overflow");
     assert!(end <= storage.len(), "ring_read_slice out of bounds");
     if dst.is_empty() {
         return;
@@ -538,6 +644,192 @@ impl SpscLocalCell {
     }
 }
 
+/// Safe exclusive handle to an arena-backed 64-byte-aligned `f32` buffer so `#![deny(unsafe_code)]`
+/// DSP modules can maintain circular history inside `ArenaPool` without `unsafe`.
+#[derive(Debug)]
+pub struct ArenaF32Slice {
+    #[cfg(not(loom))]
+    ptr: *mut f32,
+    #[cfg(not(loom))]
+    len: usize,
+    #[cfg(loom)]
+    buf: alloc::boxed::Box<[f32]>,
+}
+
+// SAFETY: Exclusively owned by a single DSP instance (`ChannelDsp`); never shared across threads.
+#[cfg(not(loom))]
+unsafe impl Send for ArenaF32Slice {}
+// SAFETY: `&self` only reads immutable slice views and `&mut self` grants exclusive write access.
+#[cfg(not(loom))]
+unsafe impl Sync for ArenaF32Slice {}
+
+impl ArenaF32Slice {
+    #[inline]
+    pub fn len(&self) -> usize {
+        #[cfg(not(loom))]
+        {
+            self.len
+        }
+        #[cfg(loom)]
+        {
+            self.buf.len()
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `ptr` points to `len` valid, 64-byte-aligned `f32` elements inside `ArenaPool`.
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+        #[cfg(loom)]
+        {
+            &self.buf
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `&mut self` guarantees exclusive access to `ptr[0..len]`.
+            unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+        #[cfg(loom)]
+        {
+            &mut self.buf
+        }
+    }
+
+    /// Volatile-zeroizes every `f32` element in this arena region.
+    #[inline]
+    pub fn volatile_zeroize(&mut self) {
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `self.ptr` points to `self.len` valid `f32` elements.
+            unsafe {
+                for i in 0..self.len {
+                    core::ptr::write_volatile(self.ptr.add(i), 0.0_f32);
+                }
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
+        #[cfg(loom)]
+        {
+            self.buf.zeroize();
+        }
+    }
+}
+
+/// Safe exclusive handle to cache-line-aligned packet slots carved from `ArenaPool`
+/// with immediate `ptr::write_volatile` scrubbing on consumption and drop.
+#[derive(Debug)]
+pub struct ArenaByteSlots {
+    #[cfg(not(loom))]
+    ptr: *mut u8,
+    num_slots: usize,
+    stride: usize,
+    #[cfg(loom)]
+    buf: alloc::boxed::Box<[u8]>,
+}
+
+// SAFETY: Exclusively owned by a single `JitterBuffer` inside `DiamPipeline`.
+#[cfg(not(loom))]
+unsafe impl Send for ArenaByteSlots {}
+// SAFETY: `&self` only reads immutable slots and `&mut self` grants exclusive mutation.
+#[cfg(not(loom))]
+unsafe impl Sync for ArenaByteSlots {}
+
+impl ArenaByteSlots {
+    #[inline]
+    pub const fn slot_count(&self) -> usize {
+        self.num_slots
+    }
+
+    #[inline]
+    pub const fn slot_stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline]
+    pub fn slot(&self, idx: usize) -> &[u8] {
+        assert!(idx < self.num_slots, "ArenaByteSlots index out of bounds");
+        let off = idx * self.stride;
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `off..off + stride` lies within the arena region allocated for this `ArenaByteSlots`.
+            unsafe { core::slice::from_raw_parts(self.ptr.add(off), self.stride) }
+        }
+        #[cfg(loom)]
+        {
+            &self.buf[off..off + self.stride]
+        }
+    }
+
+    #[inline]
+    pub fn slot_mut(&mut self, idx: usize) -> &mut [u8] {
+        assert!(idx < self.num_slots, "ArenaByteSlots index out of bounds");
+        let off = idx * self.stride;
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `&mut self` enforces exclusive access to `off..off + stride`.
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.add(off), self.stride) }
+        }
+        #[cfg(loom)]
+        {
+            &mut self.buf[off..off + self.stride]
+        }
+    }
+
+    /// Immediately overwrites slot `idx` with `0x00` using `ptr::write_volatile`.
+    #[inline]
+    pub fn volatile_zeroize_slot(&mut self, idx: usize) {
+        assert!(idx < self.num_slots, "ArenaByteSlots index out of bounds");
+        let off = idx * self.stride;
+        #[cfg(not(loom))]
+        {
+            // SAFETY: `off..off + stride` is within bounds and exclusively borrowed.
+            unsafe {
+                let base = self.ptr.add(off);
+                for i in 0..self.stride {
+                    core::ptr::write_volatile(base.add(i), 0_u8);
+                }
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
+        #[cfg(loom)]
+        {
+            self.buf[off..off + self.stride].zeroize();
+        }
+    }
+
+    /// Immediately overwrites every slot with `0x00` using `ptr::write_volatile`.
+    #[inline]
+    pub fn volatile_zeroize_all(&mut self) {
+        #[cfg(not(loom))]
+        {
+            let total = self.num_slots * self.stride;
+            // SAFETY: `0..total` is within bounds and exclusively borrowed.
+            unsafe {
+                for i in 0..total {
+                    core::ptr::write_volatile(self.ptr.add(i), 0_u8);
+                }
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
+        #[cfg(loom)]
+        {
+            self.buf.zeroize();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,7 +880,10 @@ mod tests {
             });
         }
 
-        assert!(hook_ran.load(Ordering::SeqCst), "pre-dealloc hook must run on drop");
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "pre-dealloc hook must run on drop"
+        );
         assert_eq!(
             non_zero_count.load(Ordering::SeqCst),
             0,
@@ -599,10 +894,14 @@ mod tests {
     #[test]
     fn ring_region_and_safe_helpers_work() {
         let mut arena = ArenaPool::new().expect("ArenaPool::new should succeed");
-        let raw_ptr = arena.alloc_ring_region(64).expect("alloc_ring_region failed");
+        let raw_ptr = arena
+            .alloc_ring_region(64)
+            .expect("alloc_ring_region failed");
         assert_eq!((raw_ptr as usize) % CACHE_LINE_SIZE, 0);
 
-        let storage = arena.alloc_ring_storage(64).expect("alloc_ring_storage failed");
+        let storage = arena
+            .alloc_ring_storage(64)
+            .expect("alloc_ring_storage failed");
         ring_write_f32(&storage, 3, 42.5);
         assert_eq!(ring_read_f32(&storage, 3), 42.5);
         // Consumed slot should be scrubbed to 0.0

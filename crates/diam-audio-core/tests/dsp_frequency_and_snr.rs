@@ -1,22 +1,30 @@
 use core::f64::consts::PI;
 
+use diam_audio_core::SUPPORTED_SAMPLE_RATES;
+use diam_audio_core::arena::ArenaPool;
 use diam_audio_core::dsp::agc::{
-    AgcLimiter, LookaheadLimiter, VoiceAgc, AGC_MAX_GAIN, AGC_MIN_GAIN, AGC_TARGET_RMS,
-    LIMITER_CEILING,
+    AGC_HANGOVER_SAMPLES, AGC_MAX_GAIN, AGC_MIN_GAIN, AGC_TARGET_RMS, AgcLimiter, DeEsser,
+    LIMITER_CEILING, LookaheadLimiter, VAD_RMS_THRESHOLD, VocalCompressor, VoiceAgc,
 };
-use diam_audio_core::dsp::biquad::AntiFingerprintFilterChain;
-use diam_audio_core::dsp::dither::{TpdfDither, TPDF_DITHER_SCALE};
+use diam_audio_core::dsp::biquad::{
+    AntiFingerprintFilterChain, BiquadSection, HPF_CUTOFF_HZ, VocalEqChain,
+};
+use diam_audio_core::dsp::dither::{TPDF_DITHER_SCALE, TpdfDither};
 use diam_audio_core::dsp::ftz::FtzGuard;
 use diam_audio_core::dsp::resampler::{
-    PolyphaseResampler, MAX_DRIFT_TRIM, NUM_PHASES, TAPS_PER_PHASE, UPSAMPLE_COEFF_TABLE,
+    MAX_DRIFT_TRIM, NUM_PHASES, PolyphaseResampler, TAPS_PER_PHASE, UPSAMPLE_COEFF_TABLE,
 };
 use diam_audio_core::simd::{self, scalar};
-use diam_audio_core::SUPPORTED_SAMPLE_RATES;
 use zeroize::Zeroize;
 
 const NATIVE_RATE: f64 = 48_000.0;
 
-fn generate_sine(freq_hz: f64, sample_rate_hz: f64, amplitude: f64, num_samples: usize) -> Vec<f32> {
+fn generate_sine(
+    freq_hz: f64,
+    sample_rate_hz: f64,
+    amplitude: f64,
+    num_samples: usize,
+) -> Vec<f32> {
     let mut out = Vec::with_capacity(num_samples);
     let w = 2.0 * PI * freq_hz / sample_rate_hz;
     for n in 0..num_samples {
@@ -56,7 +64,12 @@ fn measure_tone_gain_db(
 
 /// Computes `(fundamental_rms, thd_n_percent)` using coherent `f64` residual
 /// subtraction over `y` at `freq_hz` and `sample_rate_hz`.
-fn measure_thd_n_percent(y: &[f32], freq_hz: f64, sample_rate_hz: f64, phase_offset: usize) -> (f64, f64) {
+fn measure_thd_n_percent(
+    y: &[f32],
+    freq_hz: f64,
+    sample_rate_hz: f64,
+    phase_offset: usize,
+) -> (f64, f64) {
     let n = y.len();
     let w = 2.0 * PI * freq_hz / sample_rate_hz;
     let mut sum_cos = 0.0_f64;
@@ -129,10 +142,46 @@ fn biquad_butterworth_exact_spec_response() {
     chain.zeroize();
 }
 
+/// Measures steady-state `(gain_db, phase_rad)` at `freq_hz` using coherent I/Q projection
+/// after discarding `warmup_samples`.
+fn measure_tone_gain_and_phase(
+    chain: &mut AntiFingerprintFilterChain,
+    freq_hz: f64,
+    amplitude: f64,
+    warmup_samples: usize,
+    measure_samples: usize,
+) -> (f64, f64) {
+    let total = warmup_samples + measure_samples;
+    let mut buf = generate_sine(freq_hz, NATIVE_RATE, amplitude, total);
+    chain.reset();
+    chain.process_in_place(&mut buf);
+
+    let y = &buf[warmup_samples..];
+    let w = 2.0 * PI * freq_hz / NATIVE_RATE;
+    let mut sum_cos = 0.0_f64;
+    let mut sum_sin = 0.0_f64;
+    for (i, &sample) in y.iter().enumerate() {
+        let angle = w * ((warmup_samples + i) as f64);
+        let s = sample as f64;
+        sum_cos += s * angle.cos();
+        sum_sin += s * angle.sin();
+    }
+    let scale = 2.0 / (measure_samples as f64);
+    let i_comp = sum_sin * scale;
+    let q_comp = sum_cos * scale;
+    let out_amp = i_comp.hypot(q_comp);
+    let gain_db = 20.0 * (out_amp / amplitude).max(1.0e-15).log10();
+    let phase_rad = q_comp.atan2(i_comp);
+    (gain_db, phase_rad)
+}
+
 #[test]
-fn biquad_brickwall_elliptic_meets_19_5k_and_21_5k_criteria() {
+fn biquad_brickwall_fir_meets_19_5k_and_21_5k_and_linear_phase_criteria() {
     let _ftz = FtzGuard::enter();
-    let mut chain = AntiFingerprintFilterChain::new_brickwall_elliptic();
+    let mut arena = ArenaPool::new().expect("ArenaPool::new should succeed");
+    let mut chain = AntiFingerprintFilterChain::new_brickwall_fir_in_arena(&mut arena)
+        .expect("new_brickwall_fir_in_arena should succeed");
+    assert!(chain.is_vocal_eq_bypassed());
 
     // 10 Hz sub-audible attenuation > 12.0 dB
     let atten_10hz_db = -measure_tone_gain_db(&mut chain, 10.0, 0.5, 48_000, 48_000);
@@ -142,7 +191,9 @@ fn biquad_brickwall_elliptic_meets_19_5k_and_21_5k_criteria() {
     );
 
     // Passband ripple < 0.05 dB across 100 Hz .. 19.5 kHz
-    for &freq in &[100.0, 1_000.0, 4_000.0, 10_000.0, 16_000.0, 19_000.0, 19_500.0] {
+    for &freq in &[
+        100.0, 1_000.0, 4_000.0, 10_000.0, 16_000.0, 19_000.0, 19_500.0,
+    ] {
         let gain_db = measure_tone_gain_db(&mut chain, freq, 0.5, 9_600, 4_800);
         assert!(
             gain_db.abs() < 0.05,
@@ -159,6 +210,55 @@ fn biquad_brickwall_elliptic_meets_19_5k_and_21_5k_criteria() {
         );
     }
 
+    // Flat group delay (~63.0 samples) across the audible passband (zero FIR phase distortion)
+    let mut standalone = AntiFingerprintFilterChain::new_brickwall_fir_standalone();
+    let mut ref_hpf =
+        BiquadSection::butterworth_hpf(HPF_CUTOFF_HZ, NATIVE_RATE, 1.0 / 2.0_f64.sqrt());
+    let measure_hpf_phase = |hpf: &mut BiquadSection, freq_hz: f64| -> f64 {
+        let mut buf = generate_sine(freq_hz, NATIVE_RATE, 0.5, 14_400);
+        hpf.reset();
+        hpf.process_in_place(&mut buf);
+        let y = &buf[9_600..];
+        let w = 2.0 * PI * freq_hz / NATIVE_RATE;
+        let mut sum_cos = 0.0_f64;
+        let mut sum_sin = 0.0_f64;
+        for (i, &sample) in y.iter().enumerate() {
+            let angle = w * ((9_600 + i) as f64);
+            let s = sample as f64;
+            sum_cos += s * angle.cos();
+            sum_sin += s * angle.sin();
+        }
+        sum_cos.atan2(sum_sin)
+    };
+
+    let df = 50.0_f64;
+    let mut delays = Vec::new();
+    for &freq in &[1_000.0, 5_000.0, 10_000.0, 15_000.0, 19_000.0] {
+        let (_, p0) = measure_tone_gain_and_phase(&mut standalone, freq, 0.5, 9_600, 4_800);
+        let (_, p1) = measure_tone_gain_and_phase(&mut standalone, freq + df, 0.5, 9_600, 4_800);
+        let h0 = measure_hpf_phase(&mut ref_hpf, freq);
+        let h1 = measure_hpf_phase(&mut ref_hpf, freq + df);
+        let mut dp = (p1 - h1) - (p0 - h0);
+        while dp > PI {
+            dp -= 2.0 * PI;
+        }
+        while dp < -PI {
+            dp += 2.0 * PI;
+        }
+        let gd_samples = -dp / (2.0 * PI * df / NATIVE_RATE);
+        assert!(
+            (gd_samples - 63.0).abs() < 0.05,
+            "FIR group delay at {freq} Hz was {gd_samples:.4} samples (expected 63.0 ± 0.05)"
+        );
+        delays.push(gd_samples);
+    }
+    let gd_spread = delays.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - delays.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        gd_spread < 0.05,
+        "FIR group delay spread across 1..19 kHz was {gd_spread:.4} samples"
+    );
+
     // 1 kHz sine passband THD+N < 0.005%
     let mut buf = generate_sine(1_000.0, NATIVE_RATE, 0.5, 14_400);
     chain.reset();
@@ -166,7 +266,7 @@ fn biquad_brickwall_elliptic_meets_19_5k_and_21_5k_criteria() {
     let (_, thd_n_pct) = measure_thd_n_percent(&buf[9_600..], 1_000.0, NATIVE_RATE, 9_600);
     assert!(
         thd_n_pct < 0.005,
-        "1 kHz Elliptic brickwall THD+N {thd_n_pct:.6}% must be < 0.005%"
+        "1 kHz FIR brickwall THD+N {thd_n_pct:.6}% must be < 0.005%"
     );
 }
 
@@ -217,7 +317,7 @@ fn dither_tpdf_bounds_distribution_and_thd_n() {
     dither.process_in_place(&mut frame);
     let band_gains = [1.0_f32; 32];
     for chunk in frame.as_chunks_mut::<480>().0 {
-        agc_lim.process_frame(chunk, &band_gains);
+        agc_lim.process_frame_with_bypass(chunk, &band_gains, true);
     }
     let (_, thd_n_pct) = measure_thd_n_percent(&frame[9_600..], 1_000.0, NATIVE_RATE, 9_600);
     assert!(
@@ -257,7 +357,10 @@ fn agc_vad_gating_and_brickwall_limiter() {
         "Limiter should pass signal near ceiling, got {peak_out}"
     );
 
-    // 2. VAD gating: silence / low band_gains freezes AGC gain
+    // 2. VAD gating: silence / low band_gains freezes AGC gain; threshold is -42 dBFS, max gain is +9 dB
+    assert!((AGC_MAX_GAIN - 10.0_f32.powf(9.0 / 20.0)).abs() < 1.0e-5);
+    assert!((VAD_RMS_THRESHOLD - 10.0_f32.powf(-42.0 / 20.0)).abs() < 1.0e-6);
+
     let mut agc = VoiceAgc::new();
     let low_band_gains = [0.20_f32; 32]; // <= 0.35 threshold
     let mut quiet_noise = generate_sine(500.0, NATIVE_RATE, 0.01, 4_800);
@@ -268,23 +371,179 @@ fn agc_vad_gating_and_brickwall_limiter() {
         assert_eq!(agc.current_gain(), initial_gain);
     }
 
-    // Active speech (mean band_gains > 0.35 and RMS > -52 dBFS) tracks -18 dBFS target RMS
+    // Sub-threshold (-46 dBFS) speech-band gains remain gated
     let active_band_gains = [0.90_f32; 32];
-    let mut quiet_speech = generate_sine(1_000.0, NATIVE_RATE, 0.02 * 2.0_f64.sqrt(), 48_000);
-    for chunk in quiet_speech.as_chunks_mut::<480>().0 {
+    let mut sub_thresh = generate_sine(1_000.0, NATIVE_RATE, 0.005 * 2.0_f64.sqrt(), 4_800);
+    for chunk in sub_thresh.as_chunks_mut::<480>().0 {
+        agc.process_frame(chunk, &active_band_gains);
+        assert!(!agc.is_vad_active());
+        assert_eq!(agc.current_gain(), 1.0);
+    }
+
+    // Active speech at -25 dBFS (requires +7 dB <= +9 dB max) converges to -18 dBFS target RMS
+    let mut mod_speech = generate_sine(1_000.0, NATIVE_RATE, 0.056_234 * 2.0_f64.sqrt(), 48_000);
+    for chunk in mod_speech.as_chunks_mut::<480>().0 {
         agc.process_frame(chunk, &active_band_gains);
         assert!(agc.is_vad_active());
+        assert_eq!(agc.hangover_remaining(), AGC_HANGOVER_SAMPLES);
     }
     let settled_gain = agc.current_gain();
     assert!(
         (AGC_MIN_GAIN..=AGC_MAX_GAIN).contains(&settled_gain),
         "AGC gain {settled_gain} out of bounds"
     );
-    let tail = &quiet_speech[43_200..];
+    let tail = &mod_speech[43_200..];
     let tail_rms = (simd::sum_sq(tail) / (tail.len() as f32)).sqrt();
     assert!(
         (tail_rms - AGC_TARGET_RMS).abs() < 0.015,
         "Settled RMS {tail_rms} did not converge near target {AGC_TARGET_RMS}"
+    );
+
+    // 150 ms (7200 samples = 15 x 480-sample frames) hangover timer holds gain before smooth release
+    let pre_hangover_gain = agc.current_gain();
+    let mut silence_frame = [0.0_f32; 480];
+    for _ in 0..15 {
+        silence_frame.fill(0.0);
+        agc.process_frame(&mut silence_frame, &low_band_gains);
+        assert!(!agc.is_vad_active());
+        assert!(
+            (agc.current_gain() - pre_hangover_gain).abs() < 1.0e-6,
+            "AGC gain drifted during 150 ms hangover: {} vs {}",
+            agc.current_gain(),
+            pre_hangover_gain
+        );
+    }
+    assert_eq!(agc.hangover_remaining(), 0);
+    for _ in 0..120 {
+        silence_frame.fill(0.0);
+        agc.process_frame(&mut silence_frame, &low_band_gains);
+    }
+    assert!(
+        (agc.current_gain() - 1.0).abs() < 0.05,
+        "AGC gain did not smoothly release toward unity after hangover: {}",
+        agc.current_gain()
+    );
+
+    // Very quiet speech (-35 dBFS) clamps cleanly at +9.0 dB (AGC_MAX_GAIN)
+    agc.reset();
+    let mut very_quiet = generate_sine(1_000.0, NATIVE_RATE, 0.017_78 * 2.0_f64.sqrt(), 48_000);
+    for chunk in very_quiet.as_chunks_mut::<480>().0 {
+        agc.process_frame(chunk, &active_band_gains);
+    }
+    assert!(
+        (agc.current_gain() - AGC_MAX_GAIN).abs() < 0.05,
+        "Expected AGC gain to clamp near +9 dB ({AGC_MAX_GAIN}), got {}",
+        agc.current_gain()
+    );
+}
+
+#[test]
+fn vocal_conditioning_eq_deesser_and_compressor() {
+    let _ftz = FtzGuard::enter();
+
+    // 1. 5-band VocalEqChain frequency shaping + bypass_vocal_eq verification
+    let mut eq_chain =
+        AntiFingerprintFilterChain::new_brickwall_fir_standalone().with_bypass_vocal_eq(false);
+    let mut bypass_chain =
+        AntiFingerprintFilterChain::new_brickwall_fir_standalone().with_bypass_vocal_eq(true);
+
+    let g_30_eq = measure_tone_gain_db(&mut eq_chain, 30.0, 0.25, 48_000, 24_000);
+    let g_40_eq = measure_tone_gain_db(&mut eq_chain, 40.0, 0.25, 48_000, 24_000);
+    let g_80_eq = measure_tone_gain_db(&mut eq_chain, 80.0, 0.25, 48_000, 24_000);
+    let g_140_eq = measure_tone_gain_db(&mut eq_chain, 140.0, 0.25, 24_000, 24_000);
+    let g_320_eq = measure_tone_gain_db(&mut eq_chain, 320.0, 0.25, 19_200, 9_600);
+    let g_4500_eq = measure_tone_gain_db(&mut eq_chain, 4_500.0, 0.25, 9_600, 4_800);
+    let g_12000_eq = measure_tone_gain_db(&mut eq_chain, 12_000.0, 0.25, 9_600, 4_800);
+
+    assert!(
+        g_30_eq < -15.0,
+        "80 Hz HPF at 30 Hz expected < -15 dB, got {g_30_eq:.2} dB"
+    );
+    assert!(
+        g_40_eq < -10.0,
+        "80 Hz HPF at 40 Hz expected < -10 dB, got {g_40_eq:.2} dB"
+    );
+    assert!(
+        (-1.5..=-0.5).contains(&g_80_eq),
+        "80 Hz HPF + 140 Hz shelf at 80 Hz expected in [-1.5, -0.5] dB, got {g_80_eq:.2} dB"
+    );
+    assert!(
+        (0.2..=0.6).contains(&g_140_eq),
+        "140 Hz warmth shelf (cascaded with 80 Hz HPF & 320 Hz cut) expected in [0.2, 0.6] dB, got {g_140_eq:.2} dB"
+    );
+    assert!(
+        g_320_eq < -2.0,
+        "320 Hz mud cut expected < -2.0 dB, got {g_320_eq:.2} dB"
+    );
+    assert!(
+        g_4500_eq > 2.2,
+        "4.5 kHz presence peak expected > +2.2 dB, got {g_4500_eq:.2} dB"
+    );
+    assert!(
+        g_12000_eq > 1.2,
+        "10 kHz air shelf at 12 kHz expected > +1.2 dB, got {g_12000_eq:.2} dB"
+    );
+
+    // Verify standalone VocalEqChain matches integrated chain at 4.5 kHz
+    let mut standalone_eq = VocalEqChain::new();
+    let mut s_buf = generate_sine(4_500.0, NATIVE_RATE, 0.25, 14_400);
+    standalone_eq.process_in_place(&mut s_buf);
+    let (rms_4500, _) = measure_thd_n_percent(&s_buf[9_600..], 4_500.0, NATIVE_RATE, 9_600);
+    let eq_standalone_db = 20.0 * (rms_4500 / (0.25 / 2.0_f64.sqrt())).log10();
+    assert!((eq_standalone_db - g_4500_eq).abs() < 0.05);
+
+    // Bypass check: flat at 320 Hz and 4.5 kHz
+    for &freq in &[320.0, 4_500.0, 12_000.0] {
+        let g_byp = measure_tone_gain_db(&mut bypass_chain, freq, 0.25, 9_600, 4_800);
+        assert!(
+            g_byp.abs() < 0.05,
+            "bypass_vocal_eq=true not flat at {freq} Hz: {g_byp:.4} dB"
+        );
+    }
+
+    // 2. DeEsser: attenuates 6.5 kHz sibilance by up to 6 dB while leaving 1 kHz voice untouched
+    let mut deesser = DeEsser::new();
+    let mut sib = generate_sine(6_500.0, NATIVE_RATE, 0.25, 14_400);
+    deesser.process_in_place(&mut sib);
+    let (sib_rms, _) = measure_thd_n_percent(&sib[9_600..], 6_500.0, NATIVE_RATE, 9_600);
+    let sib_atten_db = -20.0 * (sib_rms / (0.25 / 2.0_f64.sqrt())).log10();
+    assert!(
+        (4.5..=6.2).contains(&sib_atten_db),
+        "DeEsser 6.5 kHz attenuation {sib_atten_db:.2} dB out of expected [4.5, 6.2] dB"
+    );
+
+    deesser.reset();
+    let mut vowel = generate_sine(1_000.0, NATIVE_RATE, 0.20, 14_400);
+    deesser.process_in_place(&mut vowel);
+    let (vowel_rms, _) = measure_thd_n_percent(&vowel[9_600..], 1_000.0, NATIVE_RATE, 9_600);
+    let vowel_delta_db = 20.0 * (vowel_rms / (0.20 / 2.0_f64.sqrt())).log10();
+    assert!(
+        vowel_delta_db.abs() < 0.05,
+        "DeEsser perturbed 1 kHz vowel by {vowel_delta_db:.4} dB"
+    );
+
+    // 3. VocalCompressor: 3.5:1 soft-knee (-20 dBFS threshold, 6 dB knee, +3.5 dB makeup)
+    let mut comp = VocalCompressor::new();
+    let quiet_rms = 10.0_f64.powf(-26.0 / 20.0);
+    let mut quiet_tone = generate_sine(1_000.0, NATIVE_RATE, quiet_rms * 2.0_f64.sqrt(), 24_000);
+    comp.process_in_place(&mut quiet_tone);
+    let (out_q_rms, _) = measure_thd_n_percent(&quiet_tone[19_200..], 1_000.0, NATIVE_RATE, 19_200);
+    let quiet_gain_db = 20.0 * (out_q_rms / quiet_rms).log10();
+    assert!(
+        (quiet_gain_db - 3.5).abs() < 0.2,
+        "Below-knee (-26 dBFS) expected +3.5 dB makeup gain, got {quiet_gain_db:.2} dB"
+    );
+
+    comp.reset();
+    let loud_rms = 10.0_f64.powf(-6.0 / 20.0);
+    let mut loud_tone = generate_sine(1_000.0, NATIVE_RATE, loud_rms * 2.0_f64.sqrt(), 24_000);
+    comp.process_in_place(&mut loud_tone);
+    let (out_l_rms, _) = measure_thd_n_percent(&loud_tone[19_200..], 1_000.0, NATIVE_RATE, 19_200);
+    let loud_gain_db = 20.0 * (out_l_rms / loud_rms).log10();
+    // +14 dB above -20 dBFS at 3.5:1 -> -10 dB GR + 3.5 dB makeup = -6.5 dB net gain
+    assert!(
+        (loud_gain_db - (-6.5)).abs() < 0.35,
+        "Above-knee (-6 dBFS) expected ~-6.5 dB net gain, got {loud_gain_db:.2} dB"
     );
 }
 

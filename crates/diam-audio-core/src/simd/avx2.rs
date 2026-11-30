@@ -318,6 +318,66 @@ pub unsafe fn mul_add(dst: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+/// Subtracts `b` from `a` into `dst`: `dst[i] = a[i] - b[i]` using AVX2.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported by the CPU.
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn sub_slices(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    let pd = dst.as_mut_ptr();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0_usize;
+
+    unsafe {
+        // SAFETY: Loop bounds guarantee `i + 8 <= n` across all three slices.
+        while i + 8 <= n {
+            let va = _mm256_loadu_ps(pa.add(i));
+            let vb = _mm256_loadu_ps(pb.add(i));
+            _mm256_storeu_ps(pd.add(i), _mm256_sub_ps(va, vb));
+            i += 8;
+        }
+
+        while i < n {
+            *pd.add(i) = *pa.add(i) - *pb.add(i);
+            i += 1;
+        }
+    }
+}
+
+/// Accumulates complex magnitude squared: `dst[i] += re[i]^2 + im[i]^2` using AVX2 + FMA.
+///
+/// # Safety
+/// Caller must ensure AVX2 and FMA are supported by the CPU.
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn complex_mag_sq_acc(dst: &mut [f32], re: &[f32], im: &[f32]) {
+    let n = dst.len().min(re.len()).min(im.len());
+    let pd = dst.as_mut_ptr();
+    let pr = re.as_ptr();
+    let pm = im.as_ptr();
+    let mut i = 0_usize;
+
+    unsafe {
+        // SAFETY: Loop bounds guarantee `i + 8 <= n` across all three slices.
+        while i + 8 <= n {
+            let vd = _mm256_loadu_ps(pd.add(i));
+            let vr = _mm256_loadu_ps(pr.add(i));
+            let vm = _mm256_loadu_ps(pm.add(i));
+            let tmp = _mm256_fmadd_ps(vr, vr, vd);
+            _mm256_storeu_ps(pd.add(i), _mm256_fmadd_ps(vm, vm, tmp));
+            i += 8;
+        }
+
+        while i < n {
+            let r = *pr.add(i);
+            let m = *pm.add(i);
+            *pd.add(i) += r * r + m * m;
+            i += 1;
+        }
+    }
+}
+
 /// Complex multiply-accumulate: `acc += a * b` using AVX2 + FMA.
 ///
 /// # Safety

@@ -44,6 +44,34 @@ pub fn choose_wasapi_period(
     rounded.clamp(min_frames, max_frames)
 }
 
+/// WASAPI shared-mode constant (`AUDCLNT_SHAREMODE_SHARED = 0`).
+pub const WASAPI_SHAREMODE_SHARED: i32 = 0;
+
+/// WASAPI exclusive-mode constant (`AUDCLNT_SHAREMODE_EXCLUSIVE = 1`).
+pub const WASAPI_SHAREMODE_EXCLUSIVE: i32 = 1;
+
+/// Selects the WASAPI `AUDCLNT_SHAREMODE` requested by `exclusive_mode`.
+#[inline]
+pub const fn select_wasapi_share_mode(exclusive_mode: bool) -> i32 {
+    if exclusive_mode {
+        WASAPI_SHAREMODE_EXCLUSIVE
+    } else {
+        WASAPI_SHAREMODE_SHARED
+    }
+}
+
+/// Computes the 100-nanosecond exclusive-mode period clamped to `min_period_hns`.
+#[inline]
+pub fn choose_wasapi_exclusive_period_hns(
+    sample_rate: u32,
+    frames_per_burst: u32,
+    min_period_hns: i64,
+) -> i64 {
+    let rate = (sample_rate.max(1)) as i64;
+    let requested_hns = ((frames_per_burst as i64) * 10_000_000) / rate;
+    requested_hns.max(min_period_hns).max(1)
+}
+
 /// Transfers a WASAPI capture packet into `bridge` and immediately scrubs the
 /// OS packet slice before `ReleaseBuffer`.
 #[cfg(any(target_os = "windows", test))]
@@ -75,44 +103,41 @@ mod platform {
     use core::ptr::{null, null_mut};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::thread::JoinHandle;
-    use windows_sys::core::{BOOL, GUID, HRESULT};
     use windows_sys::Win32::Foundation::{
         CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, eRender, AudioCategory_Communications,
-        AudioClientProperties, EDataFlow, ERole, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-        AUDCLNT_SHAREMODE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE, AUDCLNT_SHAREMODE_EXCLUSIVE,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        AUDCLNT_STREAMOPTIONS_RAW, AUDIO_STREAM_CATEGORY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-        WAVEFORMATEXTENSIBLE_0,
+        AUDCLNT_STREAMOPTIONS_RAW, AUDIO_STREAM_CATEGORY, AudioCategory_Communications,
+        AudioClientProperties, EDataFlow, ERole, MMDeviceEnumerator, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eCommunications, eConsole, eRender,
     };
     use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
     };
     use windows_sys::Win32::System::Threading::{
         AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
         WaitForSingleObject,
     };
+    use windows_sys::core::{BOOL, GUID, HRESULT};
 
     const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
     const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+    const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: HRESULT = 0x8889_0019_u32 as i32;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
         GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-    pub(super) const IID_IUNKNOWN: GUID =
-        GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+    pub(super) const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
     pub(super) const IID_IMMNOTIFICATION_CLIENT: GUID =
         GUID::from_u128(0x7991eec9_7e89_4d85_8390_6c703cec60c0);
-    const IID_IMMDEVICE_ENUMERATOR: GUID =
-        GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+    const IID_IMMDEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
     pub(super) const IID_IAUDIO_CLIENT3: GUID =
         GUID::from_u128(0x7ed4ee07_8e67_4cd4_8c1a_2b7a5987ad42);
-    const IID_IAUDIO_CAPTURE_CLIENT: GUID =
-        GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
-    const IID_IAUDIO_RENDER_CLIENT: GUID =
-        GUID::from_u128(0xf294acfc_3146_4483_a7bf_addca7c260e2);
+    const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
+    const IID_IAUDIO_RENDER_CLIENT: GUID = GUID::from_u128(0xf294acfc_3146_4483_a7bf_addca7c260e2);
 
     #[inline]
     fn guid_eq(a: &GUID, b: &GUID) -> bool {
@@ -139,8 +164,7 @@ mod platform {
             unsafe extern "system" fn(*mut c_void, EDataFlow, u32, *mut *mut c_void) -> HRESULT,
         get_default_audio_endpoint:
             unsafe extern "system" fn(*mut c_void, EDataFlow, ERole, *mut *mut c_void) -> HRESULT,
-        get_device:
-            unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT,
+        get_device: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT,
         register_endpoint_notification_callback:
             unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
         unregister_endpoint_notification_callback:
@@ -352,10 +376,8 @@ mod platform {
             *const WAVEFORMATEX,
             *mut *mut WAVEFORMATEX,
         ) -> HRESULT,
-        get_mix_format:
-            unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT,
-        get_device_period:
-            unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
+        get_mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT,
+        get_device_period: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
         start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
         stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
         reset: unsafe extern "system" fn(*mut c_void) -> HRESULT,
@@ -580,33 +602,21 @@ mod platform {
         Ok(ComHandle(enumerator_raw))
     }
 
-    fn open_endpoint_resources(
-        config: AudioStreamConfig,
-        direction: AudioDirection,
-        event: &EventHandle,
-    ) -> Result<EndpointResources, IoError> {
-        let enumerator = create_device_enumerator()?;
-        let flow = match direction {
-            AudioDirection::Capture => eCapture,
-            AudioDirection::Render => eRender,
-        };
-
-        let mut device_raw: *mut c_void = null_mut();
-        // SAFETY: `enumerator` implements `IMMDeviceEnumerator`.
-        let hr = unsafe {
-            let vtbl = com_vtbl::<IMMDeviceEnumeratorVtbl>(enumerator.as_ptr());
-            (vtbl.get_default_audio_endpoint)(
-                enumerator.as_ptr(),
-                flow,
-                eConsole,
-                &mut device_raw,
-            )
-        };
-        if hr < 0 || device_raw.is_null() {
-            return Err(IoError::DeviceOpenFailed(hr));
+    #[inline]
+    unsafe fn scrub_raw_dma_bytes(ptr: *mut u8, byte_len: usize) {
+        if ptr.is_null() || byte_len == 0 {
+            return;
         }
-        let device = ComHandle(device_raw);
+        // SAFETY: Caller guarantees `ptr..ptr + byte_len` is writable DMA memory.
+        unsafe {
+            for i in 0..byte_len {
+                core::ptr::write_volatile(ptr.add(i), 0_u8);
+            }
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
 
+    fn activate_raw_audio_client(device: &ComHandle) -> Result<ComHandle, IoError> {
         let mut client_raw: *mut c_void = null_mut();
         // SAFETY: `device` implements `IMMDevice`.
         let hr = unsafe {
@@ -636,74 +646,161 @@ mod platform {
             let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
             let _ = (vtbl.set_client_properties)(audio_client.as_ptr(), &props);
         }
+        Ok(audio_client)
+    }
+
+    fn open_endpoint_resources(
+        config: AudioStreamConfig,
+        direction: AudioDirection,
+        event: &EventHandle,
+    ) -> Result<EndpointResources, IoError> {
+        let enumerator = create_device_enumerator()?;
+        let flow = match direction {
+            AudioDirection::Capture => eCapture,
+            AudioDirection::Render => eRender,
+        };
+
+        let mut device_raw: *mut c_void = null_mut();
+        // SAFETY: `enumerator` implements `IMMDeviceEnumerator`.
+        let hr = unsafe {
+            let vtbl = com_vtbl::<IMMDeviceEnumeratorVtbl>(enumerator.as_ptr());
+            (vtbl.get_default_audio_endpoint)(enumerator.as_ptr(), flow, eConsole, &mut device_raw)
+        };
+        if hr < 0 || device_raw.is_null() {
+            return Err(IoError::DeviceOpenFailed(hr));
+        }
+        let device = ComHandle(device_raw);
+        let mut audio_client = activate_raw_audio_client(&device)?;
 
         let wfx_ext = build_pcm_float_format(config);
         let wfx_ptr = (&wfx_ext as *const WAVEFORMATEXTENSIBLE) as *const WAVEFORMATEX;
-
-        let mut default_period = 0u32;
-        let mut fundamental_period = 0u32;
-        let mut min_period = 0u32;
-        let mut max_period = 0u32;
-
-        // SAFETY: `audio_client` and `wfx_ptr` are valid.
-        let period_hr = unsafe {
-            let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
-            (vtbl.get_shared_mode_engine_period)(
-                audio_client.as_ptr(),
-                wfx_ptr,
-                &mut default_period,
-                &mut fundamental_period,
-                &mut min_period,
-                &mut max_period,
-            )
-        };
 
         let mut actual_burst = config.frames_per_burst;
         let mut actual_rate = config.sample_rate;
         let mut initialized = false;
 
-        if period_hr >= 0 {
-            let chosen_period = choose_wasapi_period(
-                config.frames_per_burst,
-                fundamental_period,
-                min_period,
-                max_period,
-            );
-            // SAFETY: `IAudioClient3::InitializeSharedAudioStream` in shared low-latency event mode.
-            let init3_hr = unsafe {
+        if config.exclusive_mode {
+            let mut default_hns = 0i64;
+            let mut min_hns = 0i64;
+            // SAFETY: `audio_client` is a valid `IAudioClient3`.
+            let _ = unsafe {
                 let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
-                (vtbl.initialize_shared_audio_stream)(
+                (vtbl.get_device_period)(audio_client.as_ptr(), &mut default_hns, &mut min_hns)
+            };
+            let exclusive_hns = choose_wasapi_exclusive_period_hns(
+                config.sample_rate,
+                config.frames_per_burst,
+                min_hns,
+            );
+            // SAFETY: `audio_client` and `wfx_ptr` are valid; `AUDCLNT_SHAREMODE_EXCLUSIVE`
+            // bypasses the Windows software mixer with equal buffer duration and periodicity.
+            let mut init_hr = unsafe {
+                let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
+                (vtbl.initialize)(
                     audio_client.as_ptr(),
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    chosen_period,
+                    exclusive_hns,
+                    exclusive_hns,
                     wfx_ptr,
                     null(),
                 )
             };
-            if init3_hr >= 0 {
-                initialized = true;
-                actual_burst = chosen_period;
-                // Query confirmed engine period/format when available.
-                let mut engine_wfx: *mut WAVEFORMATEX = null_mut();
-                let mut current_period = 0u32;
-                // SAFETY: `engine_wfx` is freed with `CoTaskMemFree` if non-null.
-                let query_hr = unsafe {
+            if init_hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                let mut aligned_frames = 0u32;
+                // SAFETY: `get_buffer_size` reports the hardware-aligned frame count.
+                let aligned_hr = unsafe {
                     let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
-                    (vtbl.get_current_shared_mode_engine_period)(
+                    (vtbl.get_buffer_size)(audio_client.as_ptr(), &mut aligned_frames)
+                };
+                if aligned_hr >= 0 && aligned_frames > 0 {
+                    let aligned_hns = (((aligned_frames as i64) * 10_000_000)
+                        + ((config.sample_rate as i64) / 2))
+                        / (config.sample_rate.max(1) as i64);
+                    audio_client = activate_raw_audio_client(&device)?;
+                    // SAFETY: Retry `AUDCLNT_SHAREMODE_EXCLUSIVE` with hardware-aligned period.
+                    init_hr = unsafe {
+                        let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
+                        (vtbl.initialize)(
+                            audio_client.as_ptr(),
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            aligned_hns,
+                            aligned_hns,
+                            wfx_ptr,
+                            null(),
+                        )
+                    };
+                }
+            }
+            if init_hr < 0 {
+                return Err(IoError::StreamInitFailed(init_hr));
+            }
+            initialized = true;
+        }
+
+        if !initialized {
+            let mut default_period = 0u32;
+            let mut fundamental_period = 0u32;
+            let mut min_period = 0u32;
+            let mut max_period = 0u32;
+
+            // SAFETY: `audio_client` and `wfx_ptr` are valid.
+            let period_hr = unsafe {
+                let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
+                (vtbl.get_shared_mode_engine_period)(
+                    audio_client.as_ptr(),
+                    wfx_ptr,
+                    &mut default_period,
+                    &mut fundamental_period,
+                    &mut min_period,
+                    &mut max_period,
+                )
+            };
+
+            if period_hr >= 0 {
+                let chosen_period = choose_wasapi_period(
+                    config.frames_per_burst,
+                    fundamental_period,
+                    min_period,
+                    max_period,
+                );
+                // SAFETY: `IAudioClient3::InitializeSharedAudioStream` in shared low-latency event mode.
+                let init3_hr = unsafe {
+                    let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
+                    (vtbl.initialize_shared_audio_stream)(
                         audio_client.as_ptr(),
-                        &mut engine_wfx,
-                        &mut current_period,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        chosen_period,
+                        wfx_ptr,
+                        null(),
                     )
                 };
-                if query_hr >= 0 {
-                    if current_period > 0 {
-                        actual_burst = current_period;
-                    }
-                    if !engine_wfx.is_null() {
-                        // SAFETY: `engine_wfx` was allocated by COM.
-                        unsafe {
-                            actual_rate = (*engine_wfx).nSamplesPerSec;
-                            CoTaskMemFree(engine_wfx as *const c_void);
+                if init3_hr >= 0 {
+                    initialized = true;
+                    actual_burst = chosen_period;
+                    // Query confirmed engine period/format when available.
+                    let mut engine_wfx: *mut WAVEFORMATEX = null_mut();
+                    let mut current_period = 0u32;
+                    // SAFETY: `engine_wfx` is freed with `CoTaskMemFree` if non-null.
+                    let query_hr = unsafe {
+                        let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
+                        (vtbl.get_current_shared_mode_engine_period)(
+                            audio_client.as_ptr(),
+                            &mut engine_wfx,
+                            &mut current_period,
+                        )
+                    };
+                    if query_hr >= 0 {
+                        if current_period > 0 {
+                            actual_burst = current_period;
+                        }
+                        if !engine_wfx.is_null() {
+                            // SAFETY: `engine_wfx` was allocated by COM.
+                            unsafe {
+                                actual_rate = (*engine_wfx).nSamplesPerSec;
+                                CoTaskMemFree(engine_wfx as *const c_void);
+                            }
                         }
                     }
                 }
@@ -744,6 +841,9 @@ mod platform {
         };
         if buf_hr < 0 || buffer_frames == 0 {
             return Err(IoError::StreamInitFailed(buf_hr));
+        }
+        if config.exclusive_mode {
+            actual_burst = buffer_frames;
         }
 
         // SAFETY: Registers shared `event` for event-driven WASAPI wakeup.
@@ -1002,21 +1102,34 @@ mod platform {
                                 break;
                             }
 
-                            if !data_ptr.is_null()
-                                && num_frames > 0
-                                && (data_ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
-                            {
+                            if !data_ptr.is_null() && num_frames > 0 {
                                 let total_samples = (num_frames as usize).saturating_mul(channels);
-                                // SAFETY: WASAPI `GetBuffer` provides `num_frames * channels`
-                                // contiguous 32-bit float samples until `ReleaseBuffer`.
-                                let packet = unsafe {
-                                    core::slice::from_raw_parts_mut(
-                                        data_ptr as *mut f32,
-                                        total_samples,
-                                    )
-                                };
-                                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0;
-                                let _ = process_wasapi_capture_packet(&mut bridge, packet, is_silent);
+                                if (data_ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
+                                {
+                                    // SAFETY: WASAPI `GetBuffer` provides `num_frames * channels`
+                                    // contiguous 32-bit float samples until `ReleaseBuffer`.
+                                    let packet = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            data_ptr as *mut f32,
+                                            total_samples,
+                                        )
+                                    };
+                                    let is_silent =
+                                        (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0;
+                                    let _ = process_wasapi_capture_packet(
+                                        &mut bridge,
+                                        packet,
+                                        is_silent,
+                                    );
+                                } else {
+                                    // SAFETY: Unaligned capture packet must still be scrubbed before `ReleaseBuffer`.
+                                    unsafe {
+                                        scrub_raw_dma_bytes(
+                                            data_ptr,
+                                            total_samples.saturating_mul(size_of::<f32>()),
+                                        );
+                                    }
+                                }
                             }
 
                             // SAFETY: Releases the exact frame count acquired from `GetBuffer`.
@@ -1075,19 +1188,27 @@ mod platform {
                         if get_hr < 0 {
                             continue;
                         }
-                        if !data_ptr.is_null()
-                            && (data_ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
-                        {
+                        if !data_ptr.is_null() {
                             let total_samples = (frames_avail as usize).saturating_mul(channels);
-                            // SAFETY: WASAPI `GetBuffer` provides `frames_avail * channels`
-                            // writable `f32` samples until `ReleaseBuffer`.
-                            let packet = unsafe {
-                                core::slice::from_raw_parts_mut(
-                                    data_ptr as *mut f32,
-                                    total_samples,
-                                )
-                            };
-                            let _ = process_wasapi_render_packet(&mut bridge, packet);
+                            if (data_ptr as usize).is_multiple_of(core::mem::align_of::<f32>()) {
+                                // SAFETY: WASAPI `GetBuffer` provides `frames_avail * channels`
+                                // writable `f32` samples until `ReleaseBuffer`.
+                                let packet = unsafe {
+                                    core::slice::from_raw_parts_mut(
+                                        data_ptr as *mut f32,
+                                        total_samples,
+                                    )
+                                };
+                                let _ = process_wasapi_render_packet(&mut bridge, packet);
+                            } else {
+                                // SAFETY: Scrub unaligned render buffer before `ReleaseBuffer`.
+                                unsafe {
+                                    scrub_raw_dma_bytes(
+                                        data_ptr,
+                                        total_samples.saturating_mul(size_of::<f32>()),
+                                    );
+                                }
+                            }
                         }
                         // SAFETY: Releases the exact frame count acquired from `GetBuffer`.
                         let rel_hr = unsafe {
@@ -1128,10 +1249,7 @@ mod platform {
             if self.audio_client.as_ptr().is_null() {
                 return Err(IoError::DeviceOpenFailed(AUDCLNT_E_DEVICE_INVALIDATED));
             }
-            let bridge = self
-                .bridge
-                .take()
-                .ok_or(IoError::StreamIoFailed(-1))?;
+            let bridge = self.bridge.take().ok_or(IoError::StreamIoFailed(-1))?;
 
             // SAFETY: `self.audio_client` is initialized and stopped.
             let hr = unsafe {
@@ -1345,6 +1463,58 @@ mod tests {
     }
 
     #[test]
+    fn wasapi_exclusive_mode_config_and_period_hns_selection() {
+        let shared_cfg = AudioStreamConfig::default();
+        assert!(!shared_cfg.exclusive_mode);
+        assert_eq!(
+            select_wasapi_share_mode(shared_cfg.exclusive_mode),
+            WASAPI_SHAREMODE_SHARED
+        );
+
+        let excl_cfg = AudioStreamConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_burst: 480,
+            exclusive_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(excl_cfg.validate(), Ok(()));
+        assert_eq!(
+            select_wasapi_share_mode(excl_cfg.exclusive_mode),
+            WASAPI_SHAREMODE_EXCLUSIVE
+        );
+        // 480 frames @ 48 kHz = 10 ms = 100,000 HNS; clamped above min_period_hns (e.g. 30,000).
+        assert_eq!(
+            choose_wasapi_exclusive_period_hns(
+                excl_cfg.sample_rate,
+                excl_cfg.frames_per_burst,
+                30_000
+            ),
+            100_000
+        );
+        // When hardware minimum device period exceeds requested period, clamp up to min_period_hns.
+        assert_eq!(
+            choose_wasapi_exclusive_period_hns(48_000, 128, 50_000),
+            50_000
+        );
+    }
+
+    #[test]
+    fn wasapi_capture_overrun_still_volatile_zeroizes_entire_dma_packet() {
+        let mut arena = ArenaPool::new().expect("ArenaPool::new failed");
+        let (prod, _cons) = SpscRingBuffer::with_capacity_in_arena(&mut arena, 16)
+            .expect("SpscRingBuffer failed")
+            .split();
+
+        let mut bridge = SpscBridge::capture(prod);
+        let mut dma_packet = [0.85_f32; 64];
+        let pushed = process_wasapi_capture_packet(&mut bridge, &mut dma_packet, false);
+        assert_eq!(pushed, 16);
+        assert_eq!(bridge.overrun_samples(), 48);
+        assert!(dma_packet.iter().all(|&s| s.to_bits() == 0));
+    }
+
+    #[test]
     fn wasapi_capture_packet_pushes_and_zeroizes_before_release() {
         let mut arena = ArenaPool::new().expect("ArenaPool::new failed");
         let (prod, mut cons) = SpscRingBuffer::new_in_arena(&mut arena)
@@ -1441,11 +1611,8 @@ mod tests {
             assert_eq!((vtbl.base.release)(client_ptr), 1);
 
             let mut unknown_out: *mut c_void = null_mut();
-            let hr_unk = (vtbl.base.query_interface)(
-                client_ptr,
-                &platform::IID_IUNKNOWN,
-                &mut unknown_out,
-            );
+            let hr_unk =
+                (vtbl.base.query_interface)(client_ptr, &platform::IID_IUNKNOWN, &mut unknown_out);
             assert_eq!(hr_unk, S_OK);
             assert_eq!(unknown_out, client_ptr);
             assert_eq!((vtbl.base.release)(unknown_out), 1);
@@ -1469,11 +1636,8 @@ mod tests {
             assert!(hr_bogus < 0);
             assert!(bogus_out.is_null());
 
-            let hr_null = (vtbl.base.query_interface)(
-                client_ptr,
-                &platform::IID_IUNKNOWN,
-                null_mut(),
-            );
+            let hr_null =
+                (vtbl.base.query_interface)(client_ptr, &platform::IID_IUNKNOWN, null_mut());
             assert!(hr_null < 0);
 
             assert_eq!((vtbl.base.release)(client_ptr), 0);
@@ -1489,7 +1653,9 @@ mod tests {
         use core::ptr::null;
         use core::sync::atomic::{AtomicBool, Ordering};
         use windows_sys::Win32::Foundation::{S_OK, WAIT_OBJECT_0};
-        use windows_sys::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender};
+        use windows_sys::Win32::Media::Audio::{
+            eCapture, eCommunications, eConsole, eMultimedia, eRender,
+        };
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
         // SAFETY: Creates an unnamed auto-reset Win32 event for test notification verification.

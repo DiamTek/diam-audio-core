@@ -7,11 +7,11 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::arena::{
-    ring_read_f32, ring_read_slice, ring_write_f32, ring_write_slice, ArenaPool, RingStorage,
-    SpscLocalCell,
-};
 use crate::Error;
+use crate::arena::{
+    ArenaPool, RingStorage, SpscLocalCell, ring_read_f32, ring_read_slice, ring_write_f32,
+    ring_write_slice,
+};
 
 /// Default SPSC capacity in samples (`85.33 ms` @ `48 kHz`).
 pub const SPSC_CAPACITY: usize = 4096;
@@ -387,9 +387,8 @@ mod tests {
 
         // Fill near capacity, pop partially, then wrap around several times
         for round in 0..10 {
-            let chunk: alloc::vec::Vec<f32> = (0..1000)
-                .map(|i| (round * 1000 + i) as f32)
-                .collect();
+            let chunk: alloc::vec::Vec<f32> =
+                (0..1000).map(|i| (round * 1000 + i) as f32).collect();
             let written = ring.push_slice(&chunk);
             assert_eq!(written, 1000);
 

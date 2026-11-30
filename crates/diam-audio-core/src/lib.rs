@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod arena;
 pub mod dsp;
+pub mod jitter;
 pub mod simd;
 pub mod spsc;
 
@@ -23,6 +24,9 @@ use crate::dsp::dither::TpdfDither;
 use crate::dsp::ftz::FtzGuard;
 use crate::dsp::ns::NoiseSuppressor;
 use crate::dsp::resampler::PolyphaseResampler;
+pub use crate::jitter::{
+    JITTER_SLOTS, JitterBuffer, MAX_TARGET_DELAY_MS, MIN_TARGET_DELAY_MS, PopOutcome,
+};
 
 /// C11 ABI version matching `DIAM_AUDIO_ABI_VERSION` in `include/diamaudio.h`.
 pub const ABI_VERSION: u32 = 0x0001_0000;
@@ -104,6 +108,9 @@ pub struct PipelineConfig {
     pub bitrate_bps: u32,
     pub fixed_packet_bytes: u32,
     pub privacy_strict: bool,
+    /// Bypasses broadcast vocal conditioning (5-band voice EQ + de-esser + vocal compressor)
+    /// while preserving sub-audible/ultrasonic protection and limiter. Defaults to `false`.
+    pub bypass_vocal_eq: bool,
 }
 
 impl Default for PipelineConfig {
@@ -115,11 +122,19 @@ impl Default for PipelineConfig {
             bitrate_bps: 48_000,
             fixed_packet_bytes: 80,
             privacy_strict: true,
+            bypass_vocal_eq: false,
         }
     }
 }
 
 impl PipelineConfig {
+    /// Returns a copy with `bypass_vocal_eq` configured.
+    #[inline]
+    pub const fn with_bypass_vocal_eq(mut self, bypass: bool) -> Self {
+        self.bypass_vocal_eq = bypass;
+        self
+    }
+
     /// Validates configuration parameters without allocating memory.
     pub fn validate(&self) -> Result<(), Error> {
         if !SUPPORTED_SAMPLE_RATES.contains(&self.input_sample_rate) {
@@ -137,11 +152,16 @@ impl PipelineConfig {
         if self.privacy_strict && self.fixed_packet_bytes == 0 {
             return Err(Error::InvalidArg);
         }
-        if self.fixed_packet_bytes != 0
-            && (self.fixed_packet_bytes < 8
-                || self.fixed_packet_bytes as usize > diam_audio_codec::MAX_PACKET_BYTES)
-        {
-            return Err(Error::InvalidArg);
+        if self.fixed_packet_bytes != 0 {
+            if self.fixed_packet_bytes < 8
+                || self.fixed_packet_bytes as usize > diam_audio_codec::MAX_PACKET_BYTES
+            {
+                return Err(Error::InvalidArg);
+            }
+            let min_bytes = (self.bitrate_bps * self.frame_ms / 8_000) + 4;
+            if self.fixed_packet_bytes < min_bytes {
+                return Err(Error::InvalidArg);
+            }
         }
         Ok(())
     }
@@ -231,25 +251,32 @@ struct ChannelDsp {
 }
 
 impl ChannelDsp {
-    fn new(input_rate: u32, privacy_strict: bool, channel_idx: u64) -> Result<Box<Self>, Error> {
+    fn new(
+        arena: &mut ArenaPool,
+        input_rate: u32,
+        privacy_strict: bool,
+        bypass_vocal_eq: bool,
+        channel_idx: u64,
+    ) -> Result<Box<Self>, Error> {
         let in_resampler = PolyphaseResampler::new(input_rate, INTERNAL_SAMPLE_RATE)?;
         let far_resampler = PolyphaseResampler::new(input_rate, INTERNAL_SAMPLE_RATE)?;
         let out_resampler = PolyphaseResampler::new(INTERNAL_SAMPLE_RATE, input_rate)?;
 
-        // In `privacy_strict = true` mode, select the 8th-order Elliptic (Cauer) brickwall
-        // variant so ultrasonic beacons >= 21.5 kHz are attenuated by > 65 dB while keeping
-        // < 0.05 dB passband ripple up to 19.5 kHz. When `privacy_strict = false`, use the
-        // standard SPEC Section 5.1 Butterworth chain.
+        // In `privacy_strict = true` mode, select the linear-phase symmetric brickwall FIR
+        // backed by `ArenaPool` so ultrasonic beacons >= 21.5 kHz are attenuated by > 65 dB
+        // while keeping < 0.05 dB passband ripple and flat FIR group delay up to 19.5 kHz.
         let filter = if privacy_strict {
-            AntiFingerprintFilterChain::new_brickwall_elliptic()
+            AntiFingerprintFilterChain::new_brickwall_fir_in_arena(arena)?
+                .with_bypass_vocal_eq(bypass_vocal_eq)
         } else {
-            AntiFingerprintFilterChain::new()
+            AntiFingerprintFilterChain::new().with_bypass_vocal_eq(bypass_vocal_eq)
         };
 
         let seq = DITHER_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let seed = seq
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (channel_idx.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        let seed = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (channel_idx
+                .wrapping_add(1)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9))
             ^ (input_rate as u64);
 
         Ok(Box::new(Self {
@@ -309,6 +336,7 @@ impl ChannelDsp {
         work_48k: &mut [f32],
         far_48k: Option<&[f32]>,
         privacy_strict: bool,
+        bypass_vocal_eq: bool,
     ) {
         let num_subframes = work_48k.len() / FRAME_SAMPLES_10MS;
         for sf in 0..num_subframes {
@@ -316,7 +344,7 @@ impl ChannelDsp {
             let end = start + FRAME_SAMPLES_10MS;
             let frame = &mut work_48k[start..end];
 
-            // Stage 1: Anti-fingerprinting HPF/LPF + optional -126 dBFS TPDF dither
+            // Stage 1: Anti-fingerprinting HPF/LPF (+ optional broadcast vocal EQ) + -126 dBFS TPDF dither
             self.filter.process_in_place(frame);
             if privacy_strict {
                 self.dither.process_in_place(frame);
@@ -330,8 +358,9 @@ impl ChannelDsp {
             // Stage 3: Hybrid Bark + INT8 GRU Neural Noise Suppression
             self.ns.process_frame(frame);
 
-            // Stage 4: VAD-gated RMS AGC + 2 ms lookahead brickwall limiter (-1.0 dBFS)
-            self.agc.process_frame(frame, self.ns.last_band_gains());
+            // Stage 4: Broadcast vocal conditioning + VAD-gated RMS AGC + 2 ms lookahead limiter
+            self.agc
+                .process_frame_with_bypass(frame, self.ns.last_band_gains(), bypass_vocal_eq);
         }
     }
 
@@ -373,16 +402,20 @@ impl Drop for ChannelDsp {
 /// working buffers in [`DiamPipeline::new`]. All hot-path methods execute with
 /// **zero heap allocations**, **zero mutexes**, **zero syscalls**, and **zero panics**.
 pub struct DiamPipeline {
-    arena: ArenaPool,
     state: PipelineState,
     ch0: Box<ChannelDsp>,
     ch1: Option<Box<ChannelDsp>>,
     encoder: Box<Encoder>,
     decoder: Box<Decoder>,
+    jitter: Box<JitterBuffer>,
+    audio_route_device_ids: (i32, i32),
     io_planar: Box<[[f32; MAX_FRAME_48K]; 2]>,
     far_io_planar: Box<[[f32; MAX_FRAME_48K]; 2]>,
     work_48k: Box<[[f32; MAX_FRAME_48K]; 2]>,
     far_48k: Box<[[f32; MAX_FRAME_48K]; 2]>,
+    // Keep `arena` last so all arena-backed fields (`ch0`, `ch1`, `jitter`) drop before
+    // `ArenaPool::drop` volatile-zeroizes and deallocates the backing memory.
+    arena: ArenaPool,
 }
 
 impl DiamPipeline {
@@ -390,7 +423,7 @@ impl DiamPipeline {
     pub fn new(config: PipelineConfig) -> Result<Self, Error> {
         config.validate()?;
 
-        let arena = ArenaPool::new()?;
+        let mut arena = ArenaPool::new()?;
         let state = PipelineState::new(config, arena.mlock_degraded(), crate::simd::diag_flag());
 
         let opus_cfg = OpusConfig::for_pipeline(
@@ -404,12 +437,21 @@ impl DiamPipeline {
 
         let encoder = Box::new(Encoder::new(opus_cfg).map_err(map_codec_error)?);
         let decoder = Box::new(Decoder::new(opus_cfg).map_err(map_codec_error)?);
+        let jitter = Box::new(JitterBuffer::new(&mut arena, config.frame_ms)?);
 
-        let ch0 = ChannelDsp::new(config.input_sample_rate, config.privacy_strict, 0)?;
+        let ch0 = ChannelDsp::new(
+            &mut arena,
+            config.input_sample_rate,
+            config.privacy_strict,
+            config.bypass_vocal_eq,
+            0,
+        )?;
         let ch1 = if config.channels == 2 {
             Some(ChannelDsp::new(
+                &mut arena,
                 config.input_sample_rate,
                 config.privacy_strict,
+                config.bypass_vocal_eq,
                 1,
             )?)
         } else {
@@ -417,16 +459,18 @@ impl DiamPipeline {
         };
 
         Ok(Self {
-            arena,
             state,
             ch0,
             ch1,
             encoder,
             decoder,
+            jitter,
+            audio_route_device_ids: (0, 0),
             io_planar: Box::new([[0.0_f32; MAX_FRAME_48K]; 2]),
             far_io_planar: Box::new([[0.0_f32; MAX_FRAME_48K]; 2]),
             work_48k: Box::new([[0.0_f32; MAX_FRAME_48K]; 2]),
             far_48k: Box::new([[0.0_f32; MAX_FRAME_48K]; 2]),
+            arena,
         })
     }
 
@@ -506,8 +550,8 @@ impl DiamPipeline {
             }
         }
 
-        let need_resample =
-            cfg.input_sample_rate != INTERNAL_SAMPLE_RATE || self.ch0.in_resampler.current_drift_trim() != 0.0;
+        let need_resample = cfg.input_sample_rate != INTERNAL_SAMPLE_RATE
+            || self.ch0.in_resampler.current_drift_trim() != 0.0;
 
         // Resample to 48 kHz (or direct 1:1 copy at 48 kHz with 0 drift trim) and run DSP Stages 1-4.
         if need_resample {
@@ -541,8 +585,12 @@ impl DiamPipeline {
         } else {
             None
         };
-        self.ch0
-            .process_48k_subframes(&mut self.work_48k[0][..n48], far0, cfg.privacy_strict);
+        self.ch0.process_48k_subframes(
+            &mut self.work_48k[0][..n48],
+            far0,
+            cfg.privacy_strict,
+            cfg.bypass_vocal_eq,
+        );
 
         if let Some(ch1_dsp) = self.ch1.as_mut() {
             let need_resamp_1 = cfg.input_sample_rate != INTERNAL_SAMPLE_RATE
@@ -578,7 +626,12 @@ impl DiamPipeline {
             } else {
                 None
             };
-            ch1_dsp.process_48k_subframes(&mut self.work_48k[1][..n48], far1, cfg.privacy_strict);
+            ch1_dsp.process_48k_subframes(
+                &mut self.work_48k[1][..n48],
+                far1,
+                cfg.privacy_strict,
+                cfg.bypass_vocal_eq,
+            );
         }
 
         // Stage 6: Pure-Rust Opus Fullband Encode + Constant-Size Padding
@@ -625,9 +678,7 @@ impl DiamPipeline {
         let total_out_samples = io_samples * channels;
 
         if out_pcm.len() < total_out_samples {
-            if scrub_input_packet
-                && let Some(pkt) = in_packet.as_deref_mut()
-            {
+            if scrub_input_packet && let Some(pkt) = in_packet.as_deref_mut() {
                 pkt.zeroize();
             }
             return Err(Error::BufferTooSmall);
@@ -646,9 +697,7 @@ impl DiamPipeline {
         }
         .map_err(map_codec_error);
 
-        if scrub_input_packet
-            && let Some(pkt) = in_packet
-        {
+        if scrub_input_packet && let Some(pkt) = in_packet {
             pkt.zeroize();
         }
 
@@ -657,8 +706,21 @@ impl DiamPipeline {
             return Err(err);
         }
 
-        let need_resample =
-            cfg.input_sample_rate != INTERNAL_SAMPLE_RATE || self.ch0.out_resampler.current_drift_trim() != 0.0;
+        let total_out = self.finish_decoded_48k_to_pcm(out_pcm);
+        self.state.frames_decoded = self.state.frames_decoded.saturating_add(1);
+        Ok(total_out)
+    }
+
+    #[inline]
+    fn finish_decoded_48k_to_pcm(&mut self, out_pcm: &mut [f32]) -> usize {
+        let cfg = self.state.config;
+        let channels = cfg.channels as usize;
+        let io_samples = cfg.io_samples_per_channel();
+        let n48 = cfg.internal_samples_per_channel();
+        let total_out_samples = io_samples * channels;
+
+        let need_resample = cfg.input_sample_rate != INTERNAL_SAMPLE_RATE
+            || self.ch0.out_resampler.current_drift_trim() != 0.0;
 
         if need_resample {
             ChannelDsp::resample_into_48k(
@@ -700,8 +762,137 @@ impl DiamPipeline {
         }
 
         self.scrub_work_buffers();
-        self.state.frames_decoded = self.state.frames_decoded.saturating_add(1);
-        Ok(total_out_samples)
+        total_out_samples
+    }
+
+    /// Inserts a QUIC datagram packet into the arena-backed [`JitterBuffer`] with zero heap
+    /// allocations. Updates adaptive jitter estimates on arrival.
+    pub fn push_jitter_packet(
+        &mut self,
+        seq: u32,
+        timestamp_48k: u32,
+        arrival_us: u64,
+        packet: &[u8],
+    ) -> Result<bool, Error> {
+        let accepted = self
+            .jitter
+            .push_packet(seq, timestamp_48k, arrival_us, packet)?;
+        let _ = self.report_buffer_fill(
+            self.jitter.current_fill_samples_48k(),
+            self.jitter.target_fill_samples_48k(),
+        );
+        Ok(accepted)
+    }
+
+    /// Pops and decodes the next playout frame from [`JitterBuffer`], invoking LBRR FEC when
+    /// packet `N` is missing and `N + 1` is available, or PLC when both are missing.
+    ///
+    /// During initial pre-roll (`PopOutcome::Buffering`), zero-fills `out_pcm[..io_samples * ch]`.
+    /// Consumed packet slots are volatile-zeroized immediately and current queue fill depth is
+    /// fed into Stage 5's PI clock-drift controller.
+    pub fn pop_jitter_frame(&mut self, out_pcm: &mut [f32]) -> Result<PopOutcome, Error> {
+        let _ftz = FtzGuard::enter();
+
+        let cfg = self.state.config;
+        let channels = cfg.channels as usize;
+        let io_samples = cfg.io_samples_per_channel();
+        let n48 = cfg.internal_samples_per_channel();
+        let total_out_samples = io_samples * channels;
+
+        if out_pcm.len() < total_out_samples {
+            return Err(Error::BufferTooSmall);
+        }
+
+        let decoder = &mut self.decoder;
+        let work_48k = &mut self.work_48k;
+        let outcome = self.jitter.pop_frame_with(|pkt_opt, is_fec| {
+            let res = match (pkt_opt, is_fec) {
+                (Some(pkt), true) => {
+                    if channels == 2 {
+                        let (w0, w1) = work_48k.split_at_mut(1);
+                        decoder.decode_fec_planar(pkt, &mut w0[0][..n48], Some(&mut w1[0][..n48]))
+                    } else {
+                        decoder.decode_fec_planar(pkt, &mut work_48k[0][..n48], None)
+                    }
+                }
+                (pkt, false) => {
+                    let pkt_ref = pkt.as_deref();
+                    if channels == 2 {
+                        let (w0, w1) = work_48k.split_at_mut(1);
+                        decoder.decode_planar(pkt_ref, &mut w0[0][..n48], Some(&mut w1[0][..n48]))
+                    } else {
+                        decoder.decode_planar(pkt_ref, &mut work_48k[0][..n48], None)
+                    }
+                }
+                (None, true) => unreachable!(),
+            };
+            res.map_err(map_codec_error)
+        });
+
+        let outcome = match outcome {
+            Ok(out) => out,
+            Err(err) => {
+                self.scrub_work_buffers();
+                return Err(err);
+            }
+        };
+
+        let _ = self.report_buffer_fill(
+            self.jitter.current_fill_samples_48k(),
+            self.jitter.target_fill_samples_48k(),
+        );
+
+        match outcome {
+            PopOutcome::Buffering => {
+                out_pcm[..total_out_samples].zeroize();
+                self.scrub_work_buffers();
+                Ok(PopOutcome::Buffering)
+            }
+            PopOutcome::Decoded(_) => {
+                let written = self.finish_decoded_48k_to_pcm(out_pcm);
+                self.state.frames_decoded = self.state.frames_decoded.saturating_add(1);
+                Ok(PopOutcome::Decoded(written))
+            }
+            PopOutcome::Fec(_) => {
+                let written = self.finish_decoded_48k_to_pcm(out_pcm);
+                self.state.frames_decoded = self.state.frames_decoded.saturating_add(1);
+                Ok(PopOutcome::Fec(written))
+            }
+            PopOutcome::Plc(_) => {
+                let written = self.finish_decoded_48k_to_pcm(out_pcm);
+                self.state.frames_decoded = self.state.frames_decoded.saturating_add(1);
+                Ok(PopOutcome::Plc(written))
+            }
+        }
+    }
+
+    /// Stores the active capture and render hardware device IDs (`0 = unspecified`)
+    /// without resetting cryptographic, DSP filter, or codec state.
+    #[inline]
+    pub fn set_audio_route_device_ids(&mut self, capture_device_id: i32, render_device_id: i32) {
+        self.audio_route_device_ids = (capture_device_id, render_device_id);
+    }
+
+    /// Returns the currently stored `(capture_device_id, render_device_id)`.
+    #[inline]
+    pub const fn audio_route_device_ids(&self) -> (i32, i32) {
+        self.audio_route_device_ids
+    }
+
+    /// Returns a read-only reference to the internal arena-backed [`JitterBuffer`].
+    #[inline]
+    pub const fn jitter(&self) -> &JitterBuffer {
+        &self.jitter
+    }
+
+    /// Registers an atomic drop-audit counter that records remaining non-zero bytes in
+    /// the 256 KiB backing arena during [`Drop`].
+    #[doc(hidden)]
+    pub fn set_arena_drop_audit_counter(
+        &mut self,
+        counter: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    ) {
+        self.arena.set_drop_audit_counter(counter);
     }
 
     /// Updates SPSC ring-buffer fill level telemetry for fractional clock-drift compensation
@@ -712,8 +903,7 @@ impl DiamPipeline {
         target_fill_samples: usize,
     ) -> Result<(), Error> {
         let fill_f32 = current_fill_samples as f32;
-        self.state.drift_fill_ema +=
-            spsc::DRIFT_EMA_ALPHA * (fill_f32 - self.state.drift_fill_ema);
+        self.state.drift_fill_ema += spsc::DRIFT_EMA_ALPHA * (fill_f32 - self.state.drift_fill_ema);
         let err = fill_f32 - (target_fill_samples as f32);
 
         self.ch0.in_resampler.update_drift(err);
@@ -736,6 +926,7 @@ impl DiamPipeline {
         }
         self.encoder.reset();
         self.decoder.reset();
+        self.jitter.reset();
         self.scrub_work_buffers();
         self.state.frames_encoded = 0;
         self.state.frames_decoded = 0;

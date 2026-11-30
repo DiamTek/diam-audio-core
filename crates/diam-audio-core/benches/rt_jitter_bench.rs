@@ -2,7 +2,7 @@ use core::f64::consts::PI;
 use std::hint::black_box;
 use std::time::Instant;
 
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use diam_audio_core::{DiamPipeline, PipelineConfig};
 
 const FRAME_SAMPLES: usize = 480;
@@ -25,6 +25,7 @@ fn pipeline_10ms_mono_strict() -> DiamPipeline {
         bitrate_bps: 48_000,
         fixed_packet_bytes: PACKET_BYTES as u32,
         privacy_strict: true,
+        bypass_vocal_eq: false,
     })
     .expect("pipeline init")
 }

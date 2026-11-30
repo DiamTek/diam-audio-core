@@ -105,6 +105,52 @@ class DiamAudio(
         }
     }
 
+    /**
+     * Inserts a QUIC datagram packet into the pipeline's arena-backed jitter buffer.
+     * Returns `true` if buffered, `false` if suppressed as duplicate/stale/out-of-window.
+     */
+    fun pushJitterPacket(
+        seq: Int,
+        timestamp48k: Int,
+        arrivalUs: Long,
+        inPacket: ByteBuffer,
+        inPacketLen: Int,
+    ): Boolean {
+        val h = requireHandle()
+        val rc = nativePushJitterPacket(h, seq, timestamp48k, arrivalUs, inPacket, inPacketLen)
+        if (rc < 0) {
+            throw RuntimeException("diam_pipeline_push_jitter_packet failed with status: $rc")
+        }
+        return rc != 0
+    }
+
+    /**
+     * Pops and decodes the next playout frame from the jitter buffer (using LBRR FEC before PLC).
+     * Returns samples written (`0` during pre-roll buffering). If `outMeta` is non-null (direct
+     * ByteBuffer >= 8 bytes), writes `[outcome, samplesWritten]` as native-endian `int32`s.
+     */
+    fun popJitterFrame(outPcm: ByteBuffer, outMeta: ByteBuffer? = null): Int {
+        val h = requireHandle()
+        val samplesWritten = nativePopJitterFrame(h, outPcm, outMeta)
+        if (samplesWritten < 0) {
+            throw RuntimeException("diam_pipeline_pop_jitter_frame failed with status: $samplesWritten")
+        }
+        return samplesWritten
+    }
+
+    /**
+     * Updates AAudio/OS hardware capture and render device IDs (`0` = unspecified/default) so
+     * GrapheneOS callers can hot-swap earpiece, speakerphone, USB-C DAC, or BLE Audio devices
+     * without losing `DiamPipeline` cryptographic or DSP state.
+     */
+    fun setAudioRouteDeviceIds(captureId: Int, renderId: Int) {
+        val h = requireHandle()
+        val status = nativeSetAudioRouteDeviceIds(h, captureId, renderId)
+        if (status != DIAM_OK) {
+            throw RuntimeException("diam_pipeline_set_audio_route_device_ids failed with status: $status")
+        }
+    }
+
     fun reset() {
         val h = requireHandle()
         val status = nativeReset(h)
@@ -162,6 +208,27 @@ class DiamAudio(
         targetFillSamples: Int,
     ): Int
 
+    private external fun nativePushJitterPacket(
+        handle: Long,
+        seq: Int,
+        timestamp48k: Int,
+        arrivalUs: Long,
+        inPacket: ByteBuffer,
+        inPacketLen: Int,
+    ): Int
+
+    private external fun nativePopJitterFrame(
+        handle: Long,
+        outPcm: ByteBuffer,
+        outMeta: ByteBuffer?,
+    ): Int
+
+    private external fun nativeSetAudioRouteDeviceIds(
+        handle: Long,
+        captureDeviceId: Int,
+        renderDeviceId: Int,
+    ): Int
+
     private external fun nativeReset(handle: Long): Int
 
     private external fun nativeDestroy(handle: Long)
@@ -169,6 +236,11 @@ class DiamAudio(
     companion object {
         const val ABI_VERSION: Int = 0x00010000
         const val DIAM_OK: Int = 0
+
+        const val JITTER_BUFFERING: Int = 0
+        const val JITTER_DECODED: Int = 1
+        const val JITTER_FEC: Int = 2
+        const val JITTER_PLC: Int = 3
 
         const val FLAG_MLOCK_ACTIVE: Int = 1 shl 0
         const val FLAG_MLOCK_DEGRADED: Int = 1 shl 1

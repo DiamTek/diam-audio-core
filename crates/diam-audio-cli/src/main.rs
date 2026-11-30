@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use diam_audio_core::{
+    ABI_VERSION, DiamPipeline, Error as CoreError, INTERNAL_SAMPLE_RATE, PipelineConfig,
+    STATUS_MLOCK_ACTIVE, STATUS_MLOCK_DEGRADED, STATUS_PRIVACY_STRICT,
     arena::ArenaPool,
     simd::{self, SimdIsa},
     spsc::{SpscRingBuffer, TARGET_FILL_SAMPLES},
-    DiamPipeline, Error as CoreError, PipelineConfig, ABI_VERSION, INTERNAL_SAMPLE_RATE,
-    STATUS_MLOCK_ACTIVE, STATUS_MLOCK_DEGRADED, STATUS_PRIVACY_STRICT,
 };
 use diam_audio_io::{AudioDevice, AudioStreamConfig, IoError, SpscBridge};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -303,6 +303,7 @@ fn run_process(
         bitrate_bps: bitrate,
         fixed_packet_bytes: pad_bytes,
         privacy_strict,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(config)?;
 
@@ -419,6 +420,7 @@ fn run_decode(input: &Path, out: &Path, simulate_loss_pct: f32) -> Result<(), Cl
         bitrate_bps: 48_000,
         fixed_packet_bytes: header.fixed_packet_bytes as u32,
         privacy_strict: header.fixed_packet_bytes != 0,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(config)?;
 
@@ -677,6 +679,7 @@ fn run_verify_privacy(input: &Path, expected_packet_bytes: u16) -> Result<(), Cl
         bitrate_bps: 48_000,
         fixed_packet_bytes: header.fixed_packet_bytes as u32,
         privacy_strict: header.fixed_packet_bytes != 0,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(decode_cfg)?;
     let ch_count = decode_cfg.channels as usize;
@@ -790,6 +793,7 @@ fn run_bench(
         bitrate_bps: 48_000,
         fixed_packet_bytes: 80,
         privacy_strict: true,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(config)?;
     let frame_samples = config.io_samples_per_channel();
@@ -797,8 +801,8 @@ fn run_bench(
     let mut template_pcm = vec![0.0_f32; frame_samples];
     for (i, sample) in template_pcm.iter_mut().enumerate() {
         let t = (i as f64) / (sample_rate as f64);
-        *sample = (0.35 * (2.0 * PI * 1_000.0 * t).sin()
-            + 0.15 * (2.0 * PI * 320.0 * t).sin()) as f32;
+        *sample =
+            (0.35 * (2.0 * PI * 1_000.0 * t).sin() + 0.15 * (2.0 * PI * 320.0 * t).sin()) as f32;
     }
 
     let mut work_pcm = vec![0.0_f32; frame_samples];
@@ -892,7 +896,6 @@ const fn isa_name(isa: SimdIsa) -> &'static str {
 fn run_inspect() -> Result<(), CliError> {
     let pipeline = DiamPipeline::new(PipelineConfig::default())?;
     let flags = pipeline.diag_flags();
-    let ffi_abi = diamaudio::diam_abi_version();
     let isa = isa_name(simd::active_isa());
     let mlock_status = if (flags & STATUS_MLOCK_ACTIVE) != 0 {
         "MLOCK_ACTIVE"
@@ -903,7 +906,7 @@ fn run_inspect() -> Result<(), CliError> {
     };
     let privacy_strict_supported = (flags & STATUS_PRIVACY_STRICT) != 0;
 
-    println!("abi_version: 0x{ABI_VERSION:08X} (ffi=0x{ffi_abi:08X})");
+    println!("abi_version: 0x{ABI_VERSION:08X}");
     println!("simd_isa: {isa}");
     println!("arena_mlock: {mlock_status}");
     println!("privacy_strict: {privacy_strict_supported}");
@@ -1051,8 +1054,7 @@ fn exchange_live_frame(
                     pipeline.process_decode(None, false, dec_pcm)?
                 }
                 Err(err)
-                    if err.kind() == ErrorKind::WouldBlock
-                        || err.kind() == ErrorKind::TimedOut =>
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
                 {
                     plc_invoked = true;
                     pipeline.process_decode(None, false, dec_pcm)?
@@ -1090,6 +1092,7 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
         bitrate_bps: opts.bitrate,
         fixed_packet_bytes: opts.pad_bytes,
         privacy_strict: opts.privacy_strict,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(config)?;
     let frame_samples_per_ch = config.io_samples_per_channel();
@@ -1104,6 +1107,7 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
         sample_rate: config.input_sample_rate,
         channels: config.channels,
         frames_per_burst: frame_samples_per_ch as u32,
+        ..Default::default()
     };
 
     let mut cap_arena = ArenaPool::new()?;
@@ -1131,10 +1135,7 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
     } else {
         println!(
             "diam-audio live loopback active ({} Hz, {} ch, {} ms, pad={} B)",
-            config.input_sample_rate,
-            config.channels,
-            config.frame_ms,
-            config.fixed_packet_bytes
+            config.input_sample_rate, config.channels, config.frame_ms, config.fixed_packet_bytes
         );
         None
     };
@@ -1147,19 +1148,23 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
     let mut rx_pkt = vec![0_u8; diam_audio_codec::MAX_PACKET_BYTES];
 
     // Optional WAV recorder for the decoded speaker output.
-    let mut wav_recorder: Option<WavWriter<BufWriter<File>>> = if let Some(ref path) = opts.record_out {
-        let spec = WavSpec {
-            channels: config.channels as u16,
-            sample_rate: config.input_sample_rate,
-            bits_per_sample: 32,
-            sample_format: SampleFormat::Float,
+    let mut wav_recorder: Option<WavWriter<BufWriter<File>>> =
+        if let Some(ref path) = opts.record_out {
+            let spec = WavSpec {
+                channels: config.channels as u16,
+                sample_rate: config.input_sample_rate,
+                bits_per_sample: 32,
+                sample_format: SampleFormat::Float,
+            };
+            let writer = WavWriter::create(path, spec)?;
+            println!(
+                "diam-audio live recording decoded output to {}",
+                path.display()
+            );
+            Some(writer)
+        } else {
+            None
         };
-        let writer = WavWriter::create(path, spec)?;
-        println!("diam-audio live recording decoded output to {}", path.display());
-        Some(writer)
-    } else {
-        None
-    };
 
     let prefill = (TARGET_FILL_SAMPLES as usize).min(frame_samples * 2);
     for _ in 0..(prefill / frame_samples).max(1) {
@@ -1206,9 +1211,7 @@ fn run_live(opts: LiveOptions) -> Result<(), CliError> {
             near_pcm[popped..].zeroize();
         }
 
-        let sock_ref = udp_sock
-            .as_ref()
-            .zip(opts.udp_peer.as_deref());
+        let sock_ref = udp_sock.as_ref().zip(opts.udp_peer.as_deref());
         let (_ok, plc) = exchange_live_frame(
             &mut pipeline,
             &mut near_pcm,
@@ -1451,8 +1454,8 @@ mod tests {
         let mut ref_pcm = Vec::with_capacity(n);
         for i in 0..n {
             let t = (i as f64) / 48_000.0;
-            let near = 0.35 * (2.0 * PI * 1_000.0 * t).sin()
-                + 0.35 * (2.0 * PI * 21_500.0 * t).sin();
+            let near =
+                0.35 * (2.0 * PI * 1_000.0 * t).sin() + 0.35 * (2.0 * PI * 21_500.0 * t).sin();
             let far = 0.12 * (2.0 * PI * 420.0 * t).sin();
             near_pcm.push(near as f32);
             ref_pcm.push(far as f32);
@@ -1460,16 +1463,7 @@ mod tests {
         write_test_wav(&near_wav, 48_000, 1, &near_pcm);
         write_test_wav(&ref_wav, 48_000, 1, &ref_pcm);
 
-        run_process(
-            &near_wav,
-            Some(&ref_wav),
-            &dopus_path,
-            10,
-            48_000,
-            80,
-            true,
-        )
-        .expect("process");
+        run_process(&near_wav, Some(&ref_wav), &dopus_path, 10, 48_000, 80, true).expect("process");
 
         run_verify_privacy(&dopus_path, 80).expect("verify-privacy");
         // Mismatched expected packet length must fail privacy check
@@ -1550,35 +1544,39 @@ mod tests {
 
     #[test]
     fn live_validation_rejects_missing_or_conflicting_mode() {
-        assert!(run_live(LiveOptions {
-            loopback: false,
-            udp_peer: None,
-            bind: None,
-            sample_rate: 48_000,
-            channels: 1,
-            frame_ms: 10,
-            bitrate: 48_000,
-            pad_bytes: 80,
-            privacy_strict: true,
-            duration_secs: 0.1,
-            record_out: None,
-        })
-        .is_err());
+        assert!(
+            run_live(LiveOptions {
+                loopback: false,
+                udp_peer: None,
+                bind: None,
+                sample_rate: 48_000,
+                channels: 1,
+                frame_ms: 10,
+                bitrate: 48_000,
+                pad_bytes: 80,
+                privacy_strict: true,
+                duration_secs: 0.1,
+                record_out: None,
+            })
+            .is_err()
+        );
 
-        assert!(run_live(LiveOptions {
-            loopback: true,
-            udp_peer: Some("127.0.0.1:5005".to_string()),
-            bind: None,
-            sample_rate: 48_000,
-            channels: 1,
-            frame_ms: 10,
-            bitrate: 48_000,
-            pad_bytes: 80,
-            privacy_strict: true,
-            duration_secs: 0.1,
-            record_out: None,
-        })
-        .is_err());
+        assert!(
+            run_live(LiveOptions {
+                loopback: true,
+                udp_peer: Some("127.0.0.1:5005".to_string()),
+                bind: None,
+                sample_rate: 48_000,
+                channels: 1,
+                frame_ms: 10,
+                bitrate: 48_000,
+                pad_bytes: 80,
+                privacy_strict: true,
+                duration_secs: 0.1,
+                record_out: None,
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1590,6 +1588,7 @@ mod tests {
             bitrate_bps: 48_000,
             fixed_packet_bytes: 80,
             privacy_strict: true,
+            bypass_vocal_eq: false,
         };
         let mut p_a = DiamPipeline::new(cfg).expect("pipeline A");
         let mut p_b = DiamPipeline::new(cfg).expect("pipeline B");

@@ -79,6 +79,26 @@ pub fn mul_add(dst: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+/// Subtracts `b` from `a` into `dst`: `dst[i] = a[i] - b[i]`.
+#[inline]
+pub fn sub_slices(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    for i in 0..n {
+        dst[i] = a[i] - b[i];
+    }
+}
+
+/// Accumulates complex magnitude squared: `dst[i] += re[i]^2 + im[i]^2`.
+#[inline]
+pub fn complex_mag_sq_acc(dst: &mut [f32], re: &[f32], im: &[f32]) {
+    let n = dst.len().min(re.len()).min(im.len());
+    for i in 0..n {
+        let r = re[i];
+        let m = im[i];
+        dst[i] += r * r + m * m;
+    }
+}
+
 /// Complex multiply-accumulate: `acc += a * b`.
 #[inline]
 pub fn complex_mac(
@@ -144,12 +164,7 @@ pub fn complex_conj_mac_scale(
 /// Quantized INT8 matrix-vector multiply with per-row dequantization scale:
 /// `output[r] = row_scales[r] * sum_c (weights_i8[r * cols + c] as f32) * input[c]`.
 #[inline]
-pub fn matvec_i8_f32(
-    weights_i8: &[i8],
-    row_scales: &[f32],
-    input: &[f32],
-    output: &mut [f32],
-) {
+pub fn matvec_i8_f32(weights_i8: &[i8], row_scales: &[f32], input: &[f32], output: &mut [f32]) {
     let cols = input.len();
     let mut rows = output.len().min(row_scales.len());
     if cols == 0 {

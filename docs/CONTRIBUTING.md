@@ -4,8 +4,8 @@ All contributions must preserve the real-time determinism, `unsafe` isolation, z
 
 ## Toolchain & Build Requirements
 
-- **Rust Toolchain:** `1.102` or newer (`rust-version = "1.102"`, `edition = "2024"` in workspace `Cargo.toml`). CI runs against `dtolnay/rust-toolchain@nightly` on `ubuntu-latest` and `windows-latest`.
-- **Zero C/C++ Compilers:** The entire workspace must compile cleanly via `cargo build --release --workspace` without C/C++ compilers, CMake, `bindgen`, `pkg-config`, OpenSSL, `libopus`, or `build.rs` C compilation.
+- **Toolchain & Build Requirements:** `rust-toolchain.toml` (`nightly`, with `rustfmt`, `clippy`, `rust-src`, `miri`), `rust-version = "1.102"`, `edition = "2024"`, `resolver = "3"`. Keep all crate code free of `#![feature(...)]` gates so downstream stable Edition 2024 builds work cleanly.
+- **Zero C/C++ Compilers:** The entire workspace must compile cleanly via `cargo build --release --workspace` without C/C++ compilers, CMake, `bindgen`, `pkg-config`, OpenSSL, `libopus`, or `build.rs` C compilation. On Windows MSVC, `.cargo/config.toml` applies `+crt-static` for zero external MSVC/UCRT DLL imports.
 - **Panic Strategy:** `[profile.release]` requires `panic = "unwind"` so `diam-audio-ffi` can enforce `std::panic::catch_unwind` across C11 ABI boundaries.
 
 ## Non-Negotiable Repository Rules
@@ -91,17 +91,21 @@ RUSTFLAGS="--cfg loom" cargo test -p diam-audio-core --release loom_spsc_concurr
 cargo test -p diam-audio-ffi --features android-jni --release
 cargo test -p diam-audio-io --all-features --release
 
-# 9. Real-time single-frame jitter benchmark (< 2.0 ms P99.99 budget) & Criterion compile check
+# 9. Security pentest, Cargo isolation, real-time jitter benchmark (< 2.0 ms P99.99) & Criterion compile check
+cargo test --workspace --test security_pentest --release
+cargo test -p diam-audio-ffi --features android-jni --test security_pentest --release
+cargo package --workspace --no-verify --allow-dirty
 cargo run --release -p diam-audio-cli -- bench --sample-rate 48000 --frame-ms 10 --iterations 50000
 cargo bench -p diam-audio-core --no-run
 
 # 10. RFC 6716 conformance, fuzz target compile, offline trainer check & multi-target CI
 cargo test -p diam-audio-codec --test rfc6716_conformance --release --locked
 cargo check --manifest-path fuzz/Cargo.toml --all-targets
-python tools/train_ns_weights.py --verify-format weights/diam_ns_gru_int8.bin
+python tools/train_ns_weights.py --verify-format crates/diam-audio-core/weights/diam_ns_gru_int8.bin
 cargo build --release --workspace
 cargo check -p diam-audio-ffi --features "android-jni,io-aaudio" --target aarch64-linux-android
-cargo check -p diam-audio-core -p diam-audio-codec --target wasm32-unknown-unknown
+cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target wasm32-unknown-unknown
+cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target thumbv7em-none-eabihf
 cargo check -p diam-audio-io --all-features --target x86_64-unknown-linux-gnu
 ```
 

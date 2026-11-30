@@ -48,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
         bitrate_bps,
         fixed_packet_bytes,
         privacy_strict,
+        bypass_vocal_eq: false,
     };
     let mut core_pipeline = match DiamPipeline::new(cfg) {
         Ok(p) => p,

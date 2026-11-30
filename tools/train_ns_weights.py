@@ -1,15 +1,18 @@
-"""Offline INT8 GRU noise-suppression trainer and binary serializer for diam-audio-core.
+"""End-to-end 48 kHz fullband neural noise & de-reverb training pipeline for diam-audio-core.
 
-Matches `crates/diam-audio-core/src/dsp/ns.rs` feature extraction, GRU gate equations,
-per-row symmetric INT8 quantization, and `DIAMNS01` binary layout byte-for-byte.
+Matches `crates/diam-audio-core/src/dsp/ns.rs` STFT, Bark filterbank, minimum-statistics
+noise PSD tracker, GRU(64 -> 64) -> Linear(64 -> 32) gate equations, per-row symmetric INT8
+quantization, and `DIAMNS01` binary layout (29,972 bytes).
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import struct
 import sys
+import urllib.request
 import wave
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,6 +40,40 @@ MIN_STAT_WINDOW_FRAMES = 30
 WEIGHTS_MAGIC = b"DIAMNS01"
 HEADER_BYTES = 20
 EXACT_WEIGHTS_BYTES = 29_972
+DEFAULT_OUT_PATH = "crates/diam-audio-core/weights/diam_ns_gru_int8.bin"
+
+# Public 48 kHz studio speech, noise, and RIR mirrors for optional bootstrap.
+VCTK_SPEAKERS = ("p225", "p226", "p227", "p228")
+SAMPLE_HTTP_MANIFEST = {
+    "clean": [
+        (
+            "vctk_p225_sample.wav",
+            "https://huggingface.co/datasets/FluidInference/vctk-48k-sample/resolve/main/clean/p225_001.wav",
+        ),
+        (
+            "vctk_p226_sample.wav",
+            "https://huggingface.co/datasets/FluidInference/vctk-48k-sample/resolve/main/clean/p226_001.wav",
+        ),
+        (
+            "vctk_p227_sample.wav",
+            "https://huggingface.co/datasets/FluidInference/vctk-48k-sample/resolve/main/clean/p227_001.wav",
+        ),
+        (
+            "vctk_p228_sample.wav",
+            "https://huggingface.co/datasets/FluidInference/vctk-48k-sample/resolve/main/clean/p228_001.wav",
+        ),
+    ],
+    "noise": [
+        (
+            "demand_dkitchen_48k.wav",
+            "https://zenodo.org/records/1227121/files/DKITCHEN_48k.zip",
+        ),
+        (
+            "demand_ooffice_48k.wav",
+            "https://zenodo.org/records/1227121/files/OOFFICE_48k.zip",
+        ),
+    ],
+}
 
 
 def _require_ml_deps():
@@ -48,7 +85,7 @@ def _require_ml_deps():
     except ImportError as exc:
         raise SystemExit(
             f"Training requires 'numpy' and 'torch' installed ({exc}). "
-            "Use --verify-format <path> for dependency-free binary validation."
+            "Use --verify-format <path> or --generate-synthetic-fallback with stdlib only."
         ) from exc
     return np, torch, nn, F
 
@@ -182,6 +219,144 @@ def print_verification_report(path: Path, summary: dict) -> None:
         )
 
 
+def write_pcm16_mono_48k_wav(path: Path, samples: list[float]) -> None:
+    """Writes normalized mono 48 kHz 16-bit WAV using Python stdlib only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    for x in samples:
+        clamped = max(-1.0, min(1.0, x))
+        val = int(round(clamped * 32767.0))
+        buf.write(struct.pack("<h", max(-32768, min(32767, val))))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE_INT)
+        wf.writeframes(buf.getvalue())
+
+
+def generate_synthetic_dataset_files(data_root: Path | str, seed: int = 0x4449414D) -> None:
+    """Generates clean speech, environmental noise, and RIR 48 kHz WAVs using stdlib only."""
+    import random
+
+    data_root = Path(data_root)
+    rng = random.Random(seed)
+    clean_dir = data_root / "clean"
+    noise_dir = data_root / "noise"
+    rir_dir = data_root / "rir"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    noise_dir.mkdir(parents=True, exist_ok=True)
+    rir_dir.mkdir(parents=True, exist_ok=True)
+
+    dur_samples = SAMPLE_RATE_INT * 3
+    for idx, spk in enumerate(VCTK_SPEAKERS):
+        f0 = 115.0 + idx * 38.0
+        f1 = 480.0 + idx * 65.0
+        f2 = 1280.0 + idx * 180.0
+        samples = [0.0] * dur_samples
+        for i in range(dur_samples):
+            t = i / SAMPLE_RATE
+            syll = 0.5 + 0.5 * math.sin(2.0 * math.pi * (2.2 + 0.4 * idx) * t)
+            env = (syll ** 0.7) if syll > 0.28 else 0.0
+            voiced = (
+                0.55 * math.sin(2.0 * math.pi * f0 * t)
+                + 0.30 * math.sin(2.0 * math.pi * 2.0 * f0 * t + 0.4)
+                + 0.18 * math.sin(2.0 * math.pi * (f1 / 3.0) * t)
+                + 0.10 * math.sin(2.0 * math.pi * f2 * t + 0.9)
+            )
+            samples[i] = max(-0.85, min(0.85, 0.32 * env * voiced))
+        write_pcm16_mono_48k_wav(clean_dir / f"synth_{spk}_48k.wav", samples)
+
+    # Generate PC fan + HVAC + white/pink mic hiss + transient keyboard noise WAVs
+    noise_profiles = ("pc_fan", "hvac_hum", "mic_hiss", "keyboard_cafe")
+    for kind in noise_profiles:
+        samples = [0.0] * dur_samples
+        b0 = b1 = b2 = b3 = b4 = b5 = b6 = 0.0
+        for i in range(dur_samples):
+            t = i / SAMPLE_RATE
+            w = rng.uniform(-1.0, 1.0)
+            b0 = 0.99886 * b0 + w * 0.0555179
+            b1 = 0.99332 * b1 + w * 0.0750759
+            b2 = 0.96900 * b2 + w * 0.1538520
+            b3 = 0.86650 * b3 + w * 0.3104856
+            b4 = 0.55000 * b4 + w * 0.5329522
+            b5 = -0.7616 * b5 - w * 0.0168980
+            pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.08
+            b6 = w * 0.115926
+            if kind == "pc_fan":
+                val = pink + 0.03 * math.sin(2.0 * math.pi * 120.0 * t) + 0.02 * math.sin(2.0 * math.pi * 240.0 * t)
+            elif kind == "hvac_hum":
+                val = pink * 0.7 + 0.05 * math.sin(2.0 * math.pi * 60.0 * t) + 0.025 * math.sin(2.0 * math.pi * 120.0 * t)
+            elif kind == "mic_hiss":
+                val = 0.04 * w + 0.4 * pink
+            else:
+                click = 0.18 * w if (i % 9600) < 240 else 0.0
+                val = 0.6 * pink + click
+            samples[i] = max(-0.9, min(0.9, val))
+        write_pcm16_mono_48k_wav(noise_dir / f"synth_{kind}_48k.wav", samples)
+
+    # Generate synthetic Room Impulse Responses (RT60 = 180..420 ms)
+    for idx, rt60 in enumerate((0.18, 0.28, 0.42)):
+        rir_len = int(SAMPLE_RATE * 0.25)
+        tau = rt60 / math.log(1000.0)
+        rir = [0.0] * rir_len
+        rir[0] = 0.85
+        for i in range(96, rir_len):
+            t = i / SAMPLE_RATE
+            rir[i] = 0.15 * rng.uniform(-1.0, 1.0) * math.exp(-t / tau)
+        write_pcm16_mono_48k_wav(rir_dir / f"synth_room_{idx}_rt{int(rt60 * 1000)}ms.wav", rir)
+
+    print(
+        f"Generated synthetic 48 kHz bootstrap WAVs into {clean_dir}, {noise_dir}, and {rir_dir}."
+    )
+
+
+def download_sample_dataset(data_root: Path, allow_synthetic_fallback: bool, seed: int) -> None:
+    """Attempts huggingface_hub or direct HTTP bootstrap into ./data/{clean,noise,rir}."""
+    clean_dir = data_root / "clean"
+    noise_dir = data_root / "noise"
+    rir_dir = data_root / "rir"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    noise_dir.mkdir(parents=True, exist_ok=True)
+    rir_dir.mkdir(parents=True, exist_ok=True)
+
+    downloaded = 0
+    try:
+        import huggingface_hub  # type: ignore  # noqa: F401
+
+        print("Detected huggingface_hub; checking Hugging Face sample mirrors...")
+    except ImportError:
+        print("huggingface_hub not installed; using urllib HTTP bootstrap where reachable...")
+
+    for subset, items in SAMPLE_HTTP_MANIFEST.items():
+        target_dir = data_root / subset
+        for filename, url in items:
+            dst = target_dir / filename
+            if dst.exists() and dst.stat().st_size > 1024:
+                downloaded += 1
+                continue
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "diam-audio-trainer/0.1"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    if resp.status == 200:
+                        dst.write_bytes(resp.read())
+                        downloaded += 1
+            except Exception as exc:
+                print(f"Note: could not fetch {url} ({exc})")
+
+    have_clean = any(clean_dir.glob("*.wav"))
+    have_noise = any(noise_dir.glob("*.wav"))
+    have_rir = any(rir_dir.glob("*.wav"))
+    if not (have_clean and have_noise and have_rir):
+        if allow_synthetic_fallback:
+            print("Using --generate-synthetic-fallback to populate missing 48 kHz WAVs...")
+            generate_synthetic_dataset_files(data_root, seed=seed)
+        else:
+            raise SystemExit(
+                f"Dataset incomplete in {data_root} (downloaded={downloaded}). "
+                "Supply local WAVs in ./data/{clean,noise,rir} or pass --generate-synthetic-fallback."
+            )
+
+
 def hz_to_erb(f_hz: float) -> float:
     return 21.4 * math.log10(1.0 + 0.004_37 * f_hz)
 
@@ -300,28 +475,35 @@ class NsFeatureExtractor:
                     bin_min_curr[:] = bin_smooth
 
             v_l3 = min(float(bin_min[1]), float(bin_min[2]))
-            v_r3 = min(float(bin_min[4]), float(bin_min[5]), float(bin_min[6]))
-            gm_3 = math.sqrt(v_l3 * v_r3)
-            raw_bg_3 = gm_3 if float(bin_min[3]) > 2.2 * gm_3 else float(bin_min[3])
+            raw_bg_3 = (
+                v_l3
+                if (float(bin_min[3]) > 2.2 * v_l3 and float(bin_min[3]) < float(bin_min[4]))
+                else float(bin_min[3])
+            )
 
             target_noise = np.empty(NUM_BINS, dtype=np.float32)
-            # k == 0
             target_noise[0] = bin_min[0] * np.float32(2.50)
-            # k == 1, 2
             for k in (1, 2):
                 slope_cap = 4.0 * raw_bg_3 * (3.0 / float(k))
                 target_noise[k] = np.float32(min(float(bin_min[k]), slope_cap) * 2.00)
-            # k == 3
             target_noise[3] = np.float32(raw_bg_3 * 1.50)
-            # k in 4..509
-            for k in range(4, NUM_BINS - 3):
+
+            v_left_low = min(float(bin_min[1]), float(bin_min[2]), float(bin_min[3]))
+            for k in (4, 5):
+                bg = (
+                    v_left_low
+                    if (float(bin_min[k]) > 2.2 * v_left_low and float(bin_min[k]) < float(bin_min[k + 1]))
+                    else float(bin_min[k])
+                )
+                target_noise[k] = np.float32(bg * 1.50)
+
+            for k in range(6, NUM_BINS - 3):
                 lo_start = max(k - 3, 1)
                 v_left = float(np.min(bin_min[lo_start:k]))
                 v_right = float(np.min(bin_min[k + 1 : k + 4]))
                 valley_gm = math.sqrt(v_left * v_right)
                 bg = valley_gm if float(bin_min[k]) > 2.2 * valley_gm else float(bin_min[k])
                 target_noise[k] = np.float32(bg * 1.45)
-            # k in 510..512
             for k in range(NUM_BINS - 3, NUM_BINS):
                 v_left = float(np.min(bin_min[k - 3 : k]))
                 bg = v_left if float(bin_min[k]) > 2.2 * v_left else float(bin_min[k])
@@ -344,14 +526,14 @@ class NsFeatureExtractor:
         return noise_psds
 
     def extract_pair(
-        self, clean: "np.ndarray", noise: "np.ndarray", noisy: "np.ndarray"
-    ) -> tuple["np.ndarray", "np.ndarray"]:
-        """Returns `(features [T, 64], oracle_gains [T, 32])` aligned with `ns.rs`."""
+        self, clean_dry: "np.ndarray", interference: "np.ndarray", noisy_reverb: "np.ndarray"
+    ) -> tuple["np.ndarray", "np.ndarray", "np.ndarray"]:
+        """Returns `(features [T, 64], irm_targets [T, 32], clean_bands [T, 32])`."""
         np = self.np
-        noisy_bins = self._stft_bin_power(noisy)
+        noisy_bins = self._stft_bin_power(noisy_reverb)
         est_noise_bins = self._track_noise_psd(noisy_bins)
-        clean_bins = self._stft_bin_power(clean)
-        noise_bins = self._stft_bin_power(noise)
+        clean_bins = self._stft_bin_power(clean_dry)
+        interf_bins = self._stft_bin_power(interference)
 
         band_sig = noisy_bins @ self.fb.T
         band_est_noise = np.maximum(est_noise_bins @ self.fb.T, np.float32(PSD_FLOOR))
@@ -369,15 +551,14 @@ class NsFeatureExtractor:
         gru_inputs = np.concatenate([feats, deltas], axis=1).astype(np.float32)
 
         clean_bands = clean_bins @ self.fb.T
-        noise_bands = noise_bins @ self.fb.T
-        # Ideal Wiener ratio target on the 32 Bark bands, matching `MIN_GAIN..1.0`.
-        oracle_gains = clean_bands / (clean_bands + noise_bands + np.float32(PSD_FLOOR))
-        oracle_gains = np.clip(oracle_gains, MIN_GAIN, 1.0).astype(np.float32)
-        # Drive pure silence frames toward MIN_GAIN to match VAD floor behavior.
+        interf_bands = interf_bins @ self.fb.T
+        # Ideal Ratio Mask (Wiener/IRM sqrt ratio) suppressing both additive noise and late reverb.
+        irm = np.sqrt(clean_bands / (clean_bands + interf_bands + np.float32(PSD_FLOOR)))
+        irm = np.clip(irm, MIN_GAIN, 1.0).astype(np.float32)
         silent_mask = np.sum(clean_bands, axis=1) < 1.0e-8
-        oracle_gains[silent_mask] = np.float32(MIN_GAIN)
+        irm[silent_mask] = np.float32(MIN_GAIN)
 
-        return gru_inputs, oracle_gains
+        return gru_inputs, irm, clean_bands
 
 
 def read_wav_mono_48k(path: Path, np) -> "np.ndarray":
@@ -452,6 +633,20 @@ def read_wav_mono_48k(path: Path, np) -> "np.ndarray":
     return audio.astype(np.float32)
 
 
+def fft_convolve_same(sig: "np.ndarray", rir: "np.ndarray", np) -> "np.ndarray":
+    """Fast linear convolution truncated to `len(sig)` preserving energy normalization."""
+    n = len(sig)
+    m = len(rir)
+    if m == 0:
+        return sig
+    nfft = 1 << (n + m - 1).bit_length()
+    s_f = np.fft.rfft(sig.astype(np.float64), n=nfft)
+    r_f = np.fft.rfft(rir.astype(np.float64), n=nfft)
+    conv = np.fft.irfft(s_f * r_f, n=nfft)[:n]
+    energy = math.sqrt(float(np.sum(rir.astype(np.float64) ** 2)) + 1.0e-12)
+    return (conv / energy).astype(np.float32)
+
+
 def generate_synthetic_speech(num_samples: int, rng, np) -> "np.ndarray":
     """Generates formant-weighted harmonic speech-like waveforms with syllabic modulation."""
     t = np.arange(num_samples, dtype=np.float32) / np.float32(SAMPLE_RATE)
@@ -463,7 +658,7 @@ def generate_synthetic_speech(num_samples: int, rng, np) -> "np.ndarray":
     g2 = float(rng.uniform(0.35, 0.75))
 
     sig = np.zeros(num_samples, dtype=np.float32)
-    max_h = min(10, int(6000.0 / f0))
+    max_h = min(12, int(6500.0 / f0))
     for h in range(1, max_h + 1):
         freq = h * f0
         amp = 1.0 / (1.0 + ((freq - f1) / bw1) ** 2) + g2 / (1.0 + ((freq - f2) / bw2) ** 2)
@@ -472,7 +667,7 @@ def generate_synthetic_speech(num_samples: int, rng, np) -> "np.ndarray":
 
     syll_rate = float(rng.uniform(1.5, 4.0))
     syll_phase = float(rng.uniform(0.0, 2.0 * math.pi))
-    duty_thresh = float(rng.uniform(-0.1, 0.5))
+    duty_thresh = float(rng.uniform(-0.1, 0.45))
     syll = np.sin(np.float32(2.0 * math.pi * syll_rate) * t + np.float32(syll_phase))
     env = np.clip((syll - duty_thresh) / max(1.0 - duty_thresh, 0.1), 0.0, 1.0)
     sig *= env
@@ -485,13 +680,13 @@ def generate_synthetic_speech(num_samples: int, rng, np) -> "np.ndarray":
 
 
 def generate_colored_noise(num_samples: int, kind: str, rng, np) -> "np.ndarray":
-    """Generates deterministic pink (Paul Kellet Voss-McCartney) or AR-colored noise."""
+    """Generates stationary pink, HVAC/fan, white, or brown noise."""
     white = rng.uniform(-1.0, 1.0, size=num_samples).astype(np.float32)
     if kind == "white":
         return (white * np.float32(0.10)).astype(np.float32)
 
     out = np.empty(num_samples, dtype=np.float32)
-    if kind == "pink":
+    if kind in ("pink", "fan"):
         b0 = b1 = b2 = b3 = b4 = b5 = b6 = 0.0
         for i in range(num_samples):
             w = float(white[i])
@@ -504,9 +699,11 @@ def generate_colored_noise(num_samples: int, kind: str, rng, np) -> "np.ndarray"
             pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362
             b6 = w * 0.115926
             out[i] = np.float32(pink * 0.11)
+        if kind == "fan":
+            t = np.arange(num_samples, dtype=np.float32) / np.float32(SAMPLE_RATE)
+            out += np.float32(0.03) * np.sin(np.float32(2.0 * math.pi * 120.0) * t)
         return out
 
-    # Low-pass colored (babble/rumble) or high-tilt noise.
     pole = 0.92 if kind == "brown" else -0.45
     acc = 0.0
     for i in range(num_samples):
@@ -515,83 +712,113 @@ def generate_colored_noise(num_samples: int, kind: str, rng, np) -> "np.ndarray"
     return out
 
 
-def build_training_sequences(args, np) -> tuple["np.ndarray", "np.ndarray"]:
+def build_training_sequences(args, np) -> tuple["np.ndarray", "np.ndarray", "np.ndarray", dict]:
     extractor = NsFeatureExtractor(np)
     rng = np.random.default_rng(args.seed)
     seq_frames = 200  # 2.0 s per sequence
     seq_samples = seq_frames * FRAME_SIZE
 
-    all_x = []
-    all_y = []
+    clean_clips: list["np.ndarray"] = []
+    noise_clips: list["np.ndarray"] = []
+    rir_clips: list["np.ndarray"] = []
 
-    if args.clean_dir is not None and args.noise_dir is not None:
+    if args.clean_dir is not None:
         clean_paths = sorted(Path(args.clean_dir).rglob("*.wav"))
-        noise_paths = sorted(Path(args.noise_dir).rglob("*.wav"))
         if not clean_paths:
             raise SystemExit(f"No WAV files found in --clean-dir: {args.clean_dir}")
+        clean_clips = [read_wav_mono_48k(p, np) for p in clean_paths]
+
+    if args.noise_dir is not None:
+        noise_paths = sorted(Path(args.noise_dir).rglob("*.wav"))
         if not noise_paths:
             raise SystemExit(f"No WAV files found in --noise-dir: {args.noise_dir}")
-
-        clean_clips = [read_wav_mono_48k(p, np) for p in clean_paths]
         noise_clips = [read_wav_mono_48k(p, np) for p in noise_paths]
 
-        num_pairs = max(64, len(clean_clips) * 4)
-        for idx in range(num_pairs):
-            c = clean_clips[idx % len(clean_clips)]
-            n = noise_clips[int(rng.integers(0, len(noise_clips)))]
+    if args.self_noise_wav is not None:
+        self_path = Path(args.self_noise_wav)
+        if not self_path.is_file():
+            raise SystemExit(f"Custom mic noise WAV not found: {self_path}")
+        noise_clips.append(read_wav_mono_48k(self_path, np))
 
+    if args.rir_dir is not None:
+        rir_paths = sorted(Path(args.rir_dir).rglob("*.wav"))
+        if not rir_paths:
+            raise SystemExit(f"No RIR WAV files found in --rir-dir: {args.rir_dir}")
+        rir_clips = [read_wav_mono_48k(p, np) for p in rir_paths]
+
+    all_x = []
+    all_y = []
+    all_w = []
+    eval_examples = []
+
+    use_wav = len(clean_clips) > 0 or len(noise_clips) > 0
+    num_sequences = max(96, len(clean_clips) * 8) if use_wav else 96
+
+    noise_kinds = ("pink", "fan", "brown", "white")
+    for idx in range(num_sequences):
+        if clean_clips:
+            c = clean_clips[idx % len(clean_clips)]
             if len(c) < seq_samples:
                 c_seg = np.tile(c, (seq_samples // max(len(c), 1)) + 1)[:seq_samples]
             else:
                 start = int(rng.integers(0, len(c) - seq_samples + 1))
                 c_seg = c[start : start + seq_samples]
+        else:
+            c_seg = (
+                np.zeros(seq_samples, dtype=np.float32)
+                if idx % 10 == 0
+                else generate_synthetic_speech(seq_samples, rng, np)
+            )
 
+        if noise_clips:
+            n = noise_clips[int(rng.integers(0, len(noise_clips)))]
             if len(n) < seq_samples:
                 n_seg = np.tile(n, (seq_samples // max(len(n), 1)) + 1)[:seq_samples]
             else:
                 start = int(rng.integers(0, len(n) - seq_samples + 1))
                 n_seg = n[start : start + seq_samples]
+        else:
+            n_seg = generate_colored_noise(seq_samples, noise_kinds[idx % len(noise_kinds)], rng, np)
 
-            snr_db = float(rng.uniform(-2.0, 25.0))
-            c_rms = float(np.sqrt(np.mean(c_seg * c_seg)))
-            n_rms = float(np.sqrt(np.mean(n_seg * n_seg)))
-            if c_rms > 1.0e-8 and n_rms > 1.0e-8:
-                scale = (c_rms / (10.0 ** (snr_db / 20.0))) / n_rms
-                n_seg = n_seg * np.float32(scale)
+        # Convolve with optional RIR so the model suppresses late reverb tails cleanly.
+        if rir_clips and (idx % 3 != 0):
+            rir = rir_clips[int(rng.integers(0, len(rir_clips)))]
+            reverb_speech = fft_convolve_same(c_seg, rir, np)
+            # Early 5 ms (240 samples) acts as direct-path target for dereverberation.
+            direct_rir = np.zeros_like(rir)
+            early_n = min(len(rir), 240)
+            direct_rir[:early_n] = rir[:early_n]
+            c_dry = fft_convolve_same(c_seg, direct_rir, np)
+            late_reverb = reverb_speech - c_dry
+        else:
+            c_dry = c_seg
+            late_reverb = np.zeros(seq_samples, dtype=np.float32)
 
-            noisy_seg = c_seg + n_seg
-            x_seq, y_seq = extractor.extract_pair(c_seg, n_seg, noisy_seg)
-            all_x.append(x_seq)
-            all_y.append(y_seq)
-    else:
-        noise_kinds = ("pink", "pink", "brown", "white")
-        num_sequences = 64
-        for idx in range(num_sequences):
-            mode = idx % 8
-            if mode == 0:
-                # Pure stationary noise sequence.
-                c_seg = np.zeros(seq_samples, dtype=np.float32)
-                n_seg = generate_colored_noise(seq_samples, noise_kinds[idx % len(noise_kinds)], rng, np)
-            elif mode == 1:
-                # Near-clean speech sequence.
-                c_seg = generate_synthetic_speech(seq_samples, rng, np)
-                n_seg = np.zeros(seq_samples, dtype=np.float32)
-            else:
-                c_seg = generate_synthetic_speech(seq_samples, rng, np)
-                n_seg = generate_colored_noise(seq_samples, noise_kinds[idx % len(noise_kinds)], rng, np)
-                snr_db = float(rng.uniform(0.0, 22.0))
-                c_rms = float(np.sqrt(np.mean(c_seg * c_seg)))
-                n_rms = float(np.sqrt(np.mean(n_seg * n_seg)))
-                if c_rms > 1.0e-8 and n_rms > 1.0e-8:
-                    scale = (c_rms / (10.0 ** (snr_db / 20.0))) / n_rms
-                    n_seg = n_seg * np.float32(scale)
+        snr_db = float(rng.uniform(-5.0, 20.0))
+        c_rms = float(np.sqrt(np.mean(c_dry * c_dry)))
+        n_rms = float(np.sqrt(np.mean(n_seg * n_seg)))
+        if c_rms > 1.0e-8 and n_rms > 1.0e-8:
+            scale = (c_rms / (10.0 ** (snr_db / 20.0))) / n_rms
+            n_seg = n_seg * np.float32(scale)
 
-            noisy_seg = c_seg + n_seg
-            x_seq, y_seq = extractor.extract_pair(c_seg, n_seg, noisy_seg)
-            all_x.append(x_seq)
-            all_y.append(y_seq)
+        interference = n_seg + late_reverb
+        noisy_mix = c_dry + interference
+        x_seq, y_seq, clean_bands = extractor.extract_pair(c_dry, interference, noisy_mix)
 
-    return np.stack(all_x, axis=0), np.stack(all_y, axis=0)
+        # Perceptual speech-distortion weights prioritize active vocal formants.
+        speech_energy = np.clip(clean_bands / (np.max(clean_bands) + 1.0e-9), 0.1, 1.0)
+        weights = (0.5 + 1.5 * speech_energy).astype(np.float32)
+
+        all_x.append(x_seq)
+        all_y.append(y_seq)
+        all_w.append(weights)
+        if idx >= num_sequences - 8:
+            eval_examples.append((c_dry, interference, noisy_mix, x_seq))
+
+    return np.stack(all_x, axis=0), np.stack(all_y, axis=0), np.stack(all_w, axis=0), {
+        "eval_examples": eval_examples,
+        "extractor": extractor,
+    }
 
 
 def quantize_and_pack_matrix(rows: int, cols: int, data: "np.ndarray", np) -> bytes:
@@ -610,7 +837,6 @@ def quantize_and_pack_matrix(rows: int, cols: int, data: "np.ndarray", np) -> by
         scales[r] = scale
 
         scaled = row * inv_scale
-        # Match `libm::roundf` (round half away from zero) clamped to [-127, 127].
         rounded = np.sign(scaled) * np.floor(np.abs(scaled) + np.float32(0.5))
         q_weights[r] = np.clip(rounded, -127.0, 127.0).astype(np.int8)
 
@@ -632,8 +858,6 @@ def export_pytorch_gru_to_bytes(model, np) -> bytes:
     w_out = model.fc_out.weight.detach().cpu().numpy().astype(np.float32)
     b_out = model.fc_out.bias.detach().cpu().numpy().astype(np.float32)
 
-    # PyTorch nn.GRU gate order is (r, z, n) = [0:H, H:2H, 2H:3H].
-    # `ns.rs` expects (w_z, w_r, w_h) and (u_z, u_r, u_h) plus separate b_w* and b_u*.
     h = HIDDEN_DIM
     w_r, w_z, w_h = w_ih[0:h, :], w_ih[h : 2 * h, :], w_ih[2 * h : 3 * h, :]
     u_r, u_z, u_h = w_hh[0:h, :], w_hh[h : 2 * h, :], w_hh[2 * h : 3 * h, :]
@@ -664,7 +888,7 @@ def export_pytorch_gru_to_bytes(model, np) -> bytes:
 
 
 def run_quantized_gru_numpy(blob: bytes, seq_x: "np.ndarray", np) -> "np.ndarray":
-    """Reference INT8 `ns.rs` GRU forward pass in NumPy to verify quantization fidelity."""
+    """Reference INT8 `ns.rs` GRU forward pass in NumPy to verify quantization parity."""
     offset = HEADER_BYTES
 
     def parse_mat(rows: int, cols: int):
@@ -724,18 +948,64 @@ def run_quantized_gru_numpy(blob: bytes, seq_x: "np.ndarray", np) -> "np.ndarray
     return gains
 
 
+def evaluate_heldout_metrics(model, blob: bytes, eval_info: dict, device, np, torch) -> tuple[float, float]:
+    """Computes FP32 vs INT8 cosine similarity and held-out SNR improvement (dB)."""
+    cos_sims = []
+    snr_gains_db = []
+    extractor: NsFeatureExtractor = eval_info["extractor"]
+
+    for c_dry, interf, _noisy, x_seq in eval_info["eval_examples"]:
+        with torch.no_grad():
+            x_t = torch.from_numpy(x_seq).unsqueeze(0).to(device)
+            fp32 = torch.clamp(model(x_t), MIN_GAIN, 1.0).cpu().numpy()[0]
+        int8 = run_quantized_gru_numpy(blob, x_seq, np)
+
+        dot = float(np.sum(fp32 * int8))
+        norm = math.sqrt(float(np.sum(fp32 * fp32)) * float(np.sum(int8 * int8)) + 1.0e-12)
+        cos_sims.append(dot / norm)
+
+        clean_bands = extractor._stft_bin_power(c_dry) @ extractor.fb.T
+        interf_bands = extractor._stft_bin_power(interf) @ extractor.fb.T
+        c_pow = float(np.sum(clean_bands))
+        n_pow = float(np.sum(interf_bands))
+        if c_pow > 1.0e-8 and n_pow > 1.0e-8:
+            in_snr = 10.0 * math.log10(c_pow / n_pow)
+            g2 = int8 * int8
+            out_sig = float(np.sum(clean_bands * g2))
+            out_noise = float(np.sum(interf_bands * g2)) + 1.0e-12
+            out_snr = 10.0 * math.log10(max(out_sig, 1.0e-12) / out_noise)
+            snr_gains_db.append(out_snr - in_snr)
+
+    mean_cos = sum(cos_sims) / max(len(cos_sims), 1)
+    mean_snr_imp = sum(snr_gains_db) / max(len(snr_gains_db), 1)
+    return mean_cos, mean_snr_imp
+
+
 def train(args) -> int:
+    data_root = Path(args.data_dir)
+    if args.download_sample_dataset:
+        download_sample_dataset(
+            data_root, allow_synthetic_fallback=args.generate_synthetic_fallback, seed=args.seed
+        )
+        if args.clean_dir is None:
+            args.clean_dir = str(data_root / "clean")
+        if args.noise_dir is None:
+            args.noise_dir = str(data_root / "noise")
+        if args.rir_dir is None and any((data_root / "rir").glob("*.wav")):
+            args.rir_dir = str(data_root / "rir")
+    elif args.generate_synthetic_fallback and args.clean_dir is None and args.noise_dir is None:
+        generate_synthetic_dataset_files(data_root, seed=args.seed)
+        args.clean_dir = str(data_root / "clean")
+        args.noise_dir = str(data_root / "noise")
+        args.rir_dir = str(data_root / "rir")
+
     np, torch, nn, F = _require_ml_deps()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    if (args.clean_dir is None) ^ (args.noise_dir is None):
-        raise SystemExit("Provide both --clean-dir and --noise-dir, or use --synthetic.")
-
-    mode_label = "synthetic" if (args.synthetic or args.clean_dir is None) else "wav-dataset"
-    print(f"Preparing training dataset ({mode_label}, seed={args.seed})...")
-    x_np, y_np = build_training_sequences(args, np)
+    print(f"Preparing 48 kHz neural NS & de-reverb dataset (seed={args.seed})...")
+    x_np, y_np, w_np, eval_info = build_training_sequences(args, np)
     print(f"Dataset shape: features={x_np.shape}, targets={y_np.shape}")
 
     class DiamNsGru(nn.Module):
@@ -752,23 +1022,30 @@ def train(args) -> int:
     model = DiamNsGru().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1.0e-4)
 
-    x_tensor = torch.from_numpy(x_np)
-    y_tensor = torch.from_numpy(y_np)
-    dataset = torch.utils.data.TensorDataset(x_tensor, y_tensor)
+    n_train = max(1, int(0.85 * len(x_np)))
+    train_ds = torch.utils.data.TensorDataset(
+        torch.from_numpy(x_np[:n_train]),
+        torch.from_numpy(y_np[:n_train]),
+        torch.from_numpy(w_np[:n_train]),
+    )
     loader = torch.utils.data.DataLoader(
-        dataset, batch_size=args.batch_size, shuffle=True, drop_last=False
+        train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False
     )
 
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
         steps = 0
-        for bx, by in loader:
+        for bx, by, bw in loader:
             bx = bx.to(device)
             by = by.to(device)
+            bw = bw.to(device)
             optimizer.zero_grad()
             pred = model(bx)
-            loss = F.mse_loss(pred, by) + 0.25 * F.l1_loss(pred, by)
+            # Perceptual speech-distortion-weighted MSE + L1 loss.
+            sq = (pred - by) ** 2
+            l1 = torch.abs(pred - by)
+            loss = torch.mean(bw * (sq + 0.30 * l1))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -780,12 +1057,14 @@ def train(args) -> int:
 
     model.eval()
     blob = export_pytorch_gru_to_bytes(model, np)
+    cos_sim, snr_imp = evaluate_heldout_metrics(model, blob, eval_info, device, np, torch)
+    print(f"Quantized INT8 vs FP32 cosine similarity: {cos_sim:.6f} (target > 0.995000)")
+    print(f"Held-out noisy/reverb SNR improvement:   +{snr_imp:.2f} dB (target > +16.00 dB)")
 
-    with torch.no_grad():
-        fp32_out = torch.clamp(model(x_tensor[:1].to(device)), MIN_GAIN, 1.0).cpu().numpy()[0]
-    int8_out = run_quantized_gru_numpy(blob, x_np[0], np)
-    quant_mae = float(np.mean(np.abs(fp32_out - int8_out)))
-    print(f"Quantization parity MAE (FP32 vs INT8): {quant_mae:.6f}")
+    if cos_sim <= 0.995:
+        print(f"Warning: INT8 cosine similarity {cos_sim:.4f} <= 0.995", file=sys.stderr)
+    if snr_imp <= 16.0:
+        print(f"Warning: held-out SNR improvement +{snr_imp:.2f} dB <= +16.0 dB", file=sys.stderr)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -793,35 +1072,66 @@ def train(args) -> int:
 
     summary = verify_weights_bytes(blob)
     print_verification_report(out_path, summary)
+    print("\nNext steps to bake weights into diam-audio-core and verify:")
+    print("  cargo test -p diam-audio-core --release --test aec_and_ns_metrics")
+    print("  cargo build --release --workspace")
     return 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Offline INT8 GRU noise-suppression weight trainer for diam-audio-core."
+        description="End-to-end 48 kHz neural NS & de-reverb trainer for diam-audio-core."
     )
     parser.add_argument(
         "--clean-dir",
         type=str,
         default=None,
-        help="Directory containing clean speech WAV files (expected/resampled to 48 kHz).",
+        help="Directory containing clean speech WAV files (auto-resampled to 48 kHz mono).",
     )
     parser.add_argument(
         "--noise-dir",
         type=str,
         default=None,
-        help="Directory containing noise WAV files (expected/resampled to 48 kHz).",
+        help="Directory containing noise WAV files (auto-resampled to 48 kHz mono).",
+    )
+    parser.add_argument(
+        "--self-noise-wav",
+        type=str,
+        default=None,
+        help="Optional user desk microphone noise WAV (e.g. recorded via diam-audio live --record-out).",
+    )
+    parser.add_argument(
+        "--rir-dir",
+        type=str,
+        default=None,
+        help="Optional directory containing Room Impulse Response (RIR) WAVs for de-reverb training.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default="./data",
+        help="Bootstrap dataset root directory (default: ./data).",
+    )
+    parser.add_argument(
+        "--download-sample-dataset",
+        action="store_true",
+        help="Download 48 kHz speech/noise subsets into ./data/{clean,noise,rir}.",
+    )
+    parser.add_argument(
+        "--generate-synthetic-fallback",
+        action="store_true",
+        help="Generate synthetic 48 kHz clean/noise/RIR WAVs in --data-dir if offline or empty.",
     )
     parser.add_argument(
         "--synthetic",
         action="store_true",
-        help="Train on deterministic synthetic speech-like harmonics and pink/colored noise.",
+        help="Train in-memory on deterministic synthetic speech harmonics and colored noise.",
     )
     parser.add_argument(
         "--epochs",
         type=int,
-        default=40,
-        help="Number of training epochs (default: 40).",
+        default=60,
+        help="Number of training epochs (default: 60).",
     )
     parser.add_argument(
         "--batch-size",
@@ -844,8 +1154,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--out",
         type=str,
-        default="weights/diam_ns_gru_int8.bin",
-        help="Output binary path (default: weights/diam_ns_gru_int8.bin).",
+        default=DEFAULT_OUT_PATH,
+        help=f"Output binary path (default: {DEFAULT_OUT_PATH}).",
     )
     parser.add_argument(
         "--verify-format",

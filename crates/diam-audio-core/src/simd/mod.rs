@@ -252,6 +252,42 @@ pub fn mul_add(dst: &mut [f32], src: &[f32], scale: f32) {
     scalar::mul_add(dst, src, scale);
 }
 
+/// Subtracts `b` from `a` into `dst`: `dst[i] = a[i] - b[i]`.
+#[inline]
+pub fn sub_slices(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if active_isa() == SimdIsa::Avx2 {
+        // SAFETY: `active_isa()` verified AVX2, FMA, and OS YMM state support.
+        unsafe { avx2::sub_slices(dst, a, b) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if active_isa() == SimdIsa::Neon {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::sub_slices(dst, a, b) };
+        return;
+    }
+    scalar::sub_slices(dst, a, b);
+}
+
+/// Accumulates complex magnitude squared: `dst[i] += re[i]^2 + im[i]^2`.
+#[inline]
+pub fn complex_mag_sq_acc(dst: &mut [f32], re: &[f32], im: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if active_isa() == SimdIsa::Avx2 {
+        // SAFETY: `active_isa()` verified AVX2, FMA, and OS YMM state support.
+        unsafe { avx2::complex_mag_sq_acc(dst, re, im) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if active_isa() == SimdIsa::Neon {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::complex_mag_sq_acc(dst, re, im) };
+        return;
+    }
+    scalar::complex_mag_sq_acc(dst, re, im);
+}
+
 /// Complex multiply-accumulate: `acc += a * b`.
 #[inline]
 pub fn complex_mac(
@@ -295,9 +331,7 @@ pub fn complex_conj_mac_scale(
     if active_isa() == SimdIsa::Avx2 {
         // SAFETY: `active_isa()` verified AVX2, FMA, and OS YMM state support.
         unsafe {
-            avx2::complex_conj_mac_scale(
-                acc_re, acc_im, a_re, a_im, b_re, b_im, scale_inv, mu,
-            );
+            avx2::complex_conj_mac_scale(acc_re, acc_im, a_re, a_im, b_re, b_im, scale_inv, mu);
         }
         return;
     }
@@ -305,9 +339,7 @@ pub fn complex_conj_mac_scale(
     if active_isa() == SimdIsa::Neon {
         // SAFETY: NEON is baseline on aarch64.
         unsafe {
-            neon::complex_conj_mac_scale(
-                acc_re, acc_im, a_re, a_im, b_re, b_im, scale_inv, mu,
-            );
+            neon::complex_conj_mac_scale(acc_re, acc_im, a_re, a_im, b_re, b_im, scale_inv, mu);
         }
         return;
     }
@@ -317,12 +349,7 @@ pub fn complex_conj_mac_scale(
 /// Quantized INT8 matrix-vector multiply with per-row dequantization scale:
 /// `output[r] = row_scales[r] * sum_c (weights_i8[r * cols + c] as f32) * input[c]`.
 #[inline]
-pub fn matvec_i8_f32(
-    weights_i8: &[i8],
-    row_scales: &[f32],
-    input: &[f32],
-    output: &mut [f32],
-) {
+pub fn matvec_i8_f32(weights_i8: &[i8], row_scales: &[f32], input: &[f32], output: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if active_isa() == SimdIsa::Avx2 {
         // SAFETY: `active_isa()` verified AVX2, FMA, and OS YMM state support.
@@ -587,6 +614,22 @@ mod tests {
             mul_add(&mut dst_simd, src, 0.425);
             scalar::mul_add(&mut dst_ref, src, 0.425);
             assert_slice_close(&dst_simd, &dst_ref, "mul_add");
+
+            // sub_slices
+            let mut dst_simd = vec![0.0_f32; len];
+            let mut dst_ref = vec![0.0_f32; len];
+            sub_slices(&mut dst_simd, &init[1..1 + len], src);
+            scalar::sub_slices(&mut dst_ref, &init[1..1 + len], src);
+            assert_slice_close(&dst_simd, &dst_ref, "sub_slices");
+
+            // complex_mag_sq_acc
+            let mut dst_simd = init[1..1 + len].to_vec();
+            let mut dst_ref = dst_simd.clone();
+            let im_backing = deterministic_f32(len + 7, 550 + len as u32);
+            let im = &im_backing[3..3 + len];
+            complex_mag_sq_acc(&mut dst_simd, src, im);
+            scalar::complex_mag_sq_acc(&mut dst_ref, src, im);
+            assert_slice_close(&dst_simd, &dst_ref, "complex_mag_sq_acc");
         }
     }
 

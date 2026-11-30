@@ -276,7 +276,6 @@ dependencies = [
  "clap",
  "diam-audio-codec",
  "diam-audio-core",
- "diam-audio-ffi",
  "diam-audio-io",
  "hound",
  "thiserror",
@@ -313,6 +312,7 @@ dependencies = [
 name = "diam-audio-ffi"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "diam-audio-codec",
  "diam-audio-core",
  "diam-audio-io",

@@ -7,7 +7,10 @@
 //! [`SpscBridge`] and immediately volatile-zeroizing capture DMA buffers before
 //! returning `AAUDIO_CALLBACK_RESULT_CONTINUE`.
 
-use crate::{AudioDevice, AudioStreamConfig, IoError, SpscBridge};
+use crate::{AudioDevice, AudioDirection, AudioStreamConfig, IoError, SpscBridge};
+
+/// AAudio unspecified / system default device ID (`AAUDIO_UNSPECIFIED = 0`).
+pub const AAUDIO_UNSPECIFIED: i32 = 0;
 
 /// AAudio result code indicating success.
 pub const AAUDIO_OK: i32 = 0;
@@ -75,6 +78,25 @@ pub(crate) unsafe extern "C" fn aaudio_error_callback(
     }));
 }
 
+/// Selects the AAudio hardware device ID for `direction` (`0` = [`AAUDIO_UNSPECIFIED`]).
+#[inline]
+pub const fn select_aaudio_device_id(config: AudioStreamConfig, direction: AudioDirection) -> i32 {
+    match direction {
+        AudioDirection::Capture => config.capture_device_id,
+        AudioDirection::Render => config.render_device_id,
+    }
+}
+
+/// Selects the initial AAudio sharing mode requested by `exclusive_mode`.
+#[inline]
+pub const fn select_aaudio_sharing_mode(exclusive_mode: bool) -> i32 {
+    if exclusive_mode {
+        AAUDIO_SHARING_MODE_EXCLUSIVE
+    } else {
+        AAUDIO_SHARING_MODE_SHARED
+    }
+}
+
 /// Processes a single AAudio `PCM_FLOAT` buffer slice via [`SpscBridge`].
 ///
 /// For capture streams, samples are pushed into [`diam_audio_core::spsc::SpscProducer`]
@@ -133,6 +155,7 @@ mod platform {
     struct AAudioSymbols {
         lib_handle: *mut c_void,
         create_stream_builder: FnCreateStreamBuilder,
+        set_device_id: FnBuilderSetInt,
         set_direction: FnBuilderSetInt,
         set_sample_rate: FnBuilderSetInt,
         set_channel_count: FnBuilderSetInt,
@@ -175,10 +198,7 @@ mod platform {
         fn load() -> Result<Self, IoError> {
             // SAFETY: `c"libaaudio.so"` is a static NUL-terminated string.
             let lib_handle = unsafe {
-                libc::dlopen(
-                    c"libaaudio.so".as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL,
-                )
+                libc::dlopen(c"libaaudio.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
             };
             if lib_handle.is_null() {
                 return Err(IoError::LibraryLoadFailed("libaaudio.so"));
@@ -191,6 +211,11 @@ mod platform {
                         lib_handle,
                         c"AAudio_createStreamBuilder",
                         "AAudio_createStreamBuilder",
+                    )?,
+                    set_device_id: resolve_sym(
+                        lib_handle,
+                        c"AAudioStreamBuilder_setDeviceId",
+                        "AAudioStreamBuilder_setDeviceId",
                     )?,
                     set_direction: resolve_sym(
                         lib_handle,
@@ -318,12 +343,25 @@ mod platform {
         }
         let ctx = unsafe { &mut *(user_data as *mut AAudioCallbackContext) };
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if !(audio_data as usize).is_multiple_of(core::mem::align_of::<f32>()) {
-                return AAUDIO_CALLBACK_RESULT_STOP;
-            }
             let Some(total_samples) = (num_frames as usize).checked_mul(ctx.channels) else {
                 return AAUDIO_CALLBACK_RESULT_STOP;
             };
+            if !(audio_data as usize).is_multiple_of(core::mem::align_of::<f32>()) {
+                if ctx.bridge.direction() == AudioDirection::Capture
+                    && let Some(total_bytes) =
+                        total_samples.checked_mul(core::mem::size_of::<f32>())
+                {
+                    let byte_ptr = audio_data as *mut u8;
+                    // SAFETY: `audio_data` covers `num_frames * channels * 4` bytes for `PCM_FLOAT`.
+                    unsafe {
+                        for i in 0..total_bytes {
+                            core::ptr::write_volatile(byte_ptr.add(i), 0_u8);
+                        }
+                    }
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                }
+                return AAUDIO_CALLBACK_RESULT_STOP;
+            }
             // SAFETY: AAudio guarantees `audio_data` points to `num_frames * channels`
             // contiguous `f32` samples for the duration of the data callback because
             // the stream was verified to use `AAUDIO_FORMAT_PCM_FLOAT` and alignment was checked.
@@ -340,10 +378,12 @@ mod platform {
         }
     }
 
-    fn open_stream_with_context(
+    fn try_open_stream_with_sharing_mode(
         syms: &AAudioSymbols,
         config: AudioStreamConfig,
+        direction: AudioDirection,
         ctx_ptr: *mut AAudioCallbackContext,
+        sharing_mode: i32,
     ) -> Result<(*mut AAudioStream, u32, u32), IoError> {
         let mut builder: *mut AAudioStreamBuilder = core::ptr::null_mut();
         // SAFETY: `builder` is a valid out-pointer.
@@ -352,19 +392,22 @@ mod platform {
             return Err(IoError::StreamInitFailed(rc));
         }
 
-        // SAFETY: `ctx_ptr` is non-null and no stream callback is running yet.
-        let direction_code = match unsafe { (*ctx_ptr).bridge.direction() } {
+        let direction_code = match direction {
             AudioDirection::Capture => AAUDIO_DIRECTION_INPUT,
             AudioDirection::Render => AAUDIO_DIRECTION_OUTPUT,
         };
+        let device_id = select_aaudio_device_id(config, direction);
 
         // SAFETY: `builder` is valid and `ctx_ptr` outlives the stream.
         unsafe {
+            if device_id != AAUDIO_UNSPECIFIED {
+                (syms.set_device_id)(builder, device_id);
+            }
             (syms.set_direction)(builder, direction_code);
             (syms.set_sample_rate)(builder, config.sample_rate as i32);
             (syms.set_channel_count)(builder, config.channels as i32);
             (syms.set_format)(builder, AAUDIO_FORMAT_PCM_FLOAT);
-            (syms.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
+            (syms.set_sharing_mode)(builder, sharing_mode);
             (syms.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
             (syms.set_frames_per_data_callback)(builder, config.frames_per_burst as i32);
             (syms.set_buffer_capacity_in_frames)(
@@ -416,6 +459,27 @@ mod platform {
         };
 
         Ok((stream, actual_sample_rate, actual_frames_per_burst))
+    }
+
+    fn open_stream_with_context(
+        syms: &AAudioSymbols,
+        config: AudioStreamConfig,
+        ctx_ptr: *mut AAudioCallbackContext,
+    ) -> Result<(*mut AAudioStream, u32, u32), IoError> {
+        // SAFETY: `ctx_ptr` is non-null and no stream callback is running yet.
+        let direction = unsafe { (*ctx_ptr).bridge.direction() };
+        let primary_mode = select_aaudio_sharing_mode(config.exclusive_mode);
+        match try_open_stream_with_sharing_mode(syms, config, direction, ctx_ptr, primary_mode) {
+            Ok(opened) => Ok(opened),
+            Err(_) if config.exclusive_mode => try_open_stream_with_sharing_mode(
+                syms,
+                config,
+                direction,
+                ctx_ptr,
+                AAUDIO_SHARING_MODE_SHARED,
+            ),
+            Err(err) => Err(err),
+        }
     }
 
     /// Low-latency Android / GrapheneOS AAudio stream device.
@@ -482,6 +546,24 @@ mod platform {
         pub fn callback_panicked(&self) -> bool {
             // SAFETY: `ctx_ptr` remains valid for the lifetime of `AAudioDevice`.
             unsafe { (*self.ctx_ptr).panicked.load(Ordering::Acquire) }
+        }
+
+        /// Updates capture and render hardware device IDs and hot-swaps the stream
+        /// via [`AudioDevice::recover`] without tearing down [`SpscBridge`] or caller DSP state.
+        pub fn set_device_ids(
+            &mut self,
+            capture_device_id: i32,
+            render_device_id: i32,
+        ) -> Result<(), IoError> {
+            self.config.capture_device_id = capture_device_id;
+            self.config.render_device_id = render_device_id;
+            self.recover()
+        }
+
+        /// Returns the active [`AudioStreamConfig`].
+        #[inline]
+        pub const fn config(&self) -> AudioStreamConfig {
+            self.config
         }
     }
 
@@ -624,6 +706,28 @@ mod platform {
             Err(IoError::UnsupportedPlatform(
                 "AAudio backend is only supported on Android / GrapheneOS",
             ))
+        }
+
+        /// Updates capture/render device IDs in config and triggers hot-swap recovery.
+        pub fn set_device_ids(
+            &mut self,
+            capture_device_id: i32,
+            render_device_id: i32,
+        ) -> Result<(), IoError> {
+            self.config.capture_device_id = capture_device_id;
+            self.config.render_device_id = render_device_id;
+            self.recover()
+        }
+
+        /// Returns the active [`AudioStreamConfig`].
+        #[inline]
+        pub const fn config(&self) -> AudioStreamConfig {
+            self.config
+        }
+
+        #[cfg(test)]
+        pub(super) fn new_stub(config: AudioStreamConfig) -> Self {
+            Self { config }
         }
     }
 
@@ -786,5 +890,70 @@ mod tests {
         assert_eq!(cons.pop_slice(&mut drained), 480);
         assert!(drained[..240].iter().all(|&s| s == 0.25_f32));
         assert!(drained[240..].iter().all(|&s| s == 0.75_f32));
+    }
+
+    #[test]
+    fn aaudio_device_id_routing_and_sharing_mode_selection() {
+        let default_cfg = AudioStreamConfig::default();
+        assert_eq!(
+            select_aaudio_device_id(default_cfg, AudioDirection::Capture),
+            AAUDIO_UNSPECIFIED
+        );
+        assert_eq!(
+            select_aaudio_device_id(default_cfg, AudioDirection::Render),
+            AAUDIO_UNSPECIFIED
+        );
+        assert_eq!(
+            select_aaudio_sharing_mode(default_cfg.exclusive_mode),
+            AAUDIO_SHARING_MODE_SHARED
+        );
+
+        let routed_cfg = AudioStreamConfig {
+            capture_device_id: 17,
+            render_device_id: 42,
+            exclusive_mode: true,
+            ..default_cfg
+        };
+        assert_eq!(
+            select_aaudio_device_id(routed_cfg, AudioDirection::Capture),
+            17
+        );
+        assert_eq!(
+            select_aaudio_device_id(routed_cfg, AudioDirection::Render),
+            42
+        );
+        assert_eq!(
+            select_aaudio_sharing_mode(routed_cfg.exclusive_mode),
+            AAUDIO_SHARING_MODE_EXCLUSIVE
+        );
+    }
+
+    #[test]
+    fn aaudio_render_slice_zeroizes_underrun_tail() {
+        let mut arena = ArenaPool::new().expect("ArenaPool::new failed");
+        let (mut prod, cons) = SpscRingBuffer::new_in_arena(&mut arena)
+            .expect("SpscRingBuffer failed")
+            .split();
+
+        let src = [0.3_f32, -0.6, 0.9, -0.15];
+        assert_eq!(prod.push_slice(&src), 4);
+
+        let mut bridge = SpscBridge::render(cons);
+        let mut dma_out = [9.5_f32; 8];
+        let rc = process_aaudio_slice(&mut bridge, &mut dma_out);
+        assert_eq!(rc, AAUDIO_CALLBACK_RESULT_CONTINUE);
+        assert_eq!(&dma_out[..4], &src);
+        assert!(dma_out[4..].iter().all(|&s| s.to_bits() == 0));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn aaudio_set_device_ids_updates_config_and_invokes_recover() {
+        let mut dev = AAudioDevice::new_stub(AudioStreamConfig::default());
+        assert_eq!(dev.config().capture_device_id, AAUDIO_UNSPECIFIED);
+        assert_eq!(dev.config().render_device_id, AAUDIO_UNSPECIFIED);
+        assert_eq!(dev.set_device_ids(101, 202), Ok(()));
+        assert_eq!(dev.config().capture_device_id, 101);
+        assert_eq!(dev.config().render_device_id, 202);
     }
 }

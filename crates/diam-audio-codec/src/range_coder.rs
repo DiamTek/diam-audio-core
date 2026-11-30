@@ -696,11 +696,7 @@ impl<'a> RangeDecoder<'a> {
         self.update_bin(sign_fm, sign_fm + 1, 1);
         let rem = self.decode_uint(256) as i32;
         let mag = k + rem;
-        if sign_fm != 0 {
-            -mag
-        } else {
-            mag
-        }
+        if sign_fm != 0 { -mag } else { mag }
     }
 }
 

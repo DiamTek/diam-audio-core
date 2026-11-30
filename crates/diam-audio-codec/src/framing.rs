@@ -254,7 +254,10 @@ impl ConstantSizePadder {
                     }
                 }
 
-                if idx.checked_add(pad_bytes).is_none_or(|end| end > packet.len()) {
+                if idx
+                    .checked_add(pad_bytes)
+                    .is_none_or(|end| end > packet.len())
+                {
                     return Err(CodecError::CorruptPacket);
                 }
 

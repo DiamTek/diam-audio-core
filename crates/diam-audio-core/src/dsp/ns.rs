@@ -63,7 +63,7 @@ const WINDOW_ENERGY_NORM: f32 = 480.0;
 const MIN_STAT_WINDOW_FRAMES: usize = 30;
 
 /// Statically embedded quantized INT8 neural noise-suppression weights.
-pub static EMBEDDED_WEIGHTS: &[u8] = include_bytes!("../../../../weights/diam_ns_gru_int8.bin");
+pub static EMBEDDED_WEIGHTS: &[u8] = include_bytes!("../../weights/diam_ns_gru_int8.bin");
 
 #[inline]
 fn fast_sigmoid(x: f32) -> f32 {
@@ -75,6 +75,37 @@ fn fast_sigmoid(x: f32) -> f32 {
 fn fast_tanh(x: f32) -> f32 {
     let xc = x.clamp(-10.0, 10.0);
     libm::tanhf(xc)
+}
+
+/// Exponential integral `E_1(v) = int_v^inf (exp(-t) / t) dt` via Abramowitz & Stegun 5.1.53/5.1.56.
+#[inline]
+#[allow(clippy::approx_constant)]
+fn exp_int_e1(v: f32) -> f32 {
+    let vc = v.clamp(1.0e-6, 40.0);
+    if vc <= 1.0 {
+        let t = vc;
+        -libm::logf(t) - 0.577_215_7_f32
+            + t * (0.999_991_93_f32
+                + t * (-0.249_910_55_f32
+                    + t * (0.055_199_68_f32 + t * (-0.009_760_04_f32 + t * 0.001_078_57_f32))))
+    } else {
+        let num = vc * vc + 2.334_733_f32 * vc + 0.250_621_f32;
+        let den = vc * vc + 3.330_657_f32 * vc + 1.681_534_f32;
+        (libm::expf(-vc) / vc) * (num / den)
+    }
+}
+
+/// Ephraim-Malah MMSE-LSA (Log-Spectral Amplitude) spectral gain estimator weighted by
+/// soft Speech Presence Probability (OM-LSA style) to eliminate musical noise while
+/// preserving active speech harmonics.
+#[inline]
+fn mmse_lsa_gain(xi: f32, gamma: f32, floor: f32) -> f32 {
+    let xi_ratio = xi / (1.0 + xi);
+    let v = (xi_ratio * gamma).clamp(1.0e-6, 40.0);
+    let e1 = exp_int_e1(v);
+    let g_lsa = (xi_ratio * libm::expf(0.5_f32 * e1)).clamp(floor, 1.0);
+    let spp = (xi / (0.12_f32 + xi)).clamp(0.0, 1.0);
+    (floor + spp * (g_lsa - floor)).clamp(floor, 1.0)
 }
 
 #[inline]
@@ -782,7 +813,11 @@ impl NoiseSuppressor {
         // 2. Forward 1024-point real FFT.
         if self
             .fft_forward
-            .process_with_scratch(&mut self.time_buf, &mut self.spec_buf, &mut self.fft_scratch)
+            .process_with_scratch(
+                &mut self.time_buf,
+                &mut self.spec_buf,
+                &mut self.fft_scratch,
+            )
             .is_err()
         {
             return;
@@ -801,33 +836,52 @@ impl NoiseSuppressor {
         let mut total_band_power = 0.0_f32;
         for b in 0..NUM_BANDS {
             let bf = &self.bands[b];
-            let mut e_sig = 0.0_f32;
-            let mut e_noise = 0.0_f32;
-            for (idx, &w) in bf.weights.iter().enumerate() {
-                let k = bf.start_bin + idx;
-                e_sig += w * self.bin_power[k];
-                e_noise += w * self.bin_noise_psd[k];
-            }
+            let end_bin = bf.start_bin + bf.weights.len();
+            let (e_sig, e_noise) = if bf.weights.len() >= 8 {
+                (
+                    crate::simd::dot_product(&bf.weights, &self.bin_power[bf.start_bin..end_bin]),
+                    crate::simd::dot_product(
+                        &bf.weights,
+                        &self.bin_noise_psd[bf.start_bin..end_bin],
+                    ),
+                )
+            } else {
+                let mut es = 0.0_f32;
+                let mut en = 0.0_f32;
+                for (idx, &w) in bf.weights.iter().enumerate() {
+                    let k = bf.start_bin + idx;
+                    es += w * self.bin_power[k];
+                    en += w * self.bin_noise_psd[k];
+                }
+                (es, en)
+            };
             self.band_power[b] = e_sig;
             self.band_noise_psd[b] = e_noise;
             total_band_power += e_sig;
         }
 
         // Smooth clean-bypass protection when global signal SNR > 20 dB (and non-silent),
-        // measured from integrated upper-spectrum bin noise (> 3.75 kHz) vs total bin power.
+        // combining sub-speech-fundamental (< 187 Hz) + upper-spectrum (> 2.1 kHz) noise
+        // with full-band noise ratio so clean harmonics pass untouched while HVAC, fan,
+        // and mic hiss disable bypass cleanly.
         let is_silence = total_band_power < 1.0e-8_f32;
         let total_bin_power: f32 = self.bin_power[1..NUM_BINS].iter().sum();
-        let high_bin_noise: f32 = self.bin_noise_psd[80..427].iter().sum();
-        let high_noise_ratio = high_bin_noise / (total_bin_power + PSD_FLOOR);
+        let low_high_noise: f32 = self.bin_noise_psd[1..4].iter().sum::<f32>()
+            + self.bin_noise_psd[45..427].iter().sum::<f32>();
+        let full_noise: f32 = self.bin_noise_psd[1..427].iter().sum();
+        let low_high_ratio = low_high_noise / (total_bin_power + PSD_FLOOR);
+        let full_ratio = full_noise / (total_bin_power + PSD_FLOOR);
         let clean_bypass = if is_silence || self.frame_count < 6 {
             0.0
         } else {
-            (1.0 - high_noise_ratio / 0.005).clamp(0.0, 1.0)
+            let by_lh = 1.0 - (low_high_ratio - 0.002).max(0.0) / 0.008;
+            let by_full = 1.0 - (full_ratio - 0.025).max(0.0) / 0.08;
+            by_lh.min(by_full).clamp(0.0, 1.0)
         };
         let band_floor = MIN_GAIN + (0.94 - MIN_GAIN) * clean_bypass;
 
-        // 5. Compute per-band Decision-Directed spectral gain + GRU neural features.
-        let oversub = 2.40_f32;
+        // 5. Compute per-band Decision-Directed MMSE-LSA gain + GRU neural features.
+        let oversub = 1.80_f32;
         let mut spec_band_gains = [MIN_GAIN; NUM_BANDS];
         for b in 0..NUM_BANDS {
             let sig = self.band_power[b];
@@ -835,15 +889,21 @@ impl NoiseSuppressor {
 
             let gamma = (sig / noise).clamp(0.0, 1.0e6);
             let excess = (gamma - oversub).max(0.0);
-            let prev_xi = (self.prev_band_gain[b] * self.prev_band_gain[b]) * self.prev_band_gamma[b];
-            let alpha_dd = if b < 2 { 0.75_f32 } else { 0.45_f32 };
+            let prev_xi =
+                (self.prev_band_gain[b] * self.prev_band_gain[b]) * self.prev_band_gamma[b];
+            let alpha_dd = if b < 2 {
+                0.85_f32
+            } else if excess > prev_xi {
+                0.45_f32
+            } else {
+                0.80_f32
+            };
             let xi = (alpha_dd * prev_xi + (1.0 - alpha_dd) * excess).clamp(1.0e-4, 1.0e6);
 
-            let xi_sq = xi * xi;
             let g_spec = if is_silence {
                 MIN_GAIN
             } else {
-                (xi_sq / (2.40 + xi_sq)).clamp(band_floor, 1.0)
+                mmse_lsa_gain(xi, gamma, band_floor)
             };
             spec_band_gains[b] = g_spec;
             self.prev_band_gain[b] = g_spec;
@@ -872,12 +932,12 @@ impl NoiseSuppressor {
         }
 
         // 8. Interpolate 32 Bark band gains to 513 FFT bins and refine with bin-level
-        // Decision-Directed Wiener suppression so inter-harmonic noise bins are attenuated
-        // while high-SNR speech harmonic peaks in active bands are preserved.
+        // Decision-Directed Ephraim-Malah MMSE-LSA suppression so steady noise is attenuated
+        // without musical-noise artifacts while active speech harmonic peaks are preserved.
         for k in 0..NUM_BINS {
             let interp = self.bin_to_band[k];
-            let g_band =
-                interp.w0 * self.last_band_gains[interp.b0 as usize] + interp.w1 * self.last_band_gains[interp.b1 as usize];
+            let g_band = interp.w0 * self.last_band_gains[interp.b0 as usize]
+                + interp.w1 * self.last_band_gains[interp.b1 as usize];
 
             let sig_k = self.bin_power[k];
             let noise_k = self.bin_noise_psd[k].max(PSD_FLOOR);
@@ -885,21 +945,20 @@ impl NoiseSuppressor {
             let excess_k = (gamma_k - oversub).max(0.0);
             let prev_xi_k =
                 (self.prev_bin_gain[k] * self.prev_bin_gain[k]) * self.prev_bin_gamma[k];
-            let alpha_dd_bin = if g_band < 0.25 {
-                0.75_f32
+            let alpha_dd_bin = if g_band < 0.35 {
+                0.94_f32
             } else if excess_k > prev_xi_k {
-                0.45_f32
-            } else {
                 0.50_f32
+            } else {
+                0.75_f32
             };
-            let xi_k = (alpha_dd_bin * prev_xi_k + (1.0 - alpha_dd_bin) * excess_k)
-                .clamp(1.0e-4, 1.0e6);
+            let xi_k =
+                (alpha_dd_bin * prev_xi_k + (1.0 - alpha_dd_bin) * excess_k).clamp(1.0e-4, 1.0e6);
 
-            let xi_k_sq = xi_k * xi_k;
             let g_dd_k = if is_silence {
                 MIN_GAIN
             } else {
-                (xi_k_sq / (2.40 + xi_k_sq)).clamp(band_floor, 1.0)
+                mmse_lsa_gain(xi_k, gamma_k, band_floor)
             };
             self.prev_bin_gain[k] = g_dd_k;
             self.prev_bin_gamma[k] = gamma_k;
@@ -907,8 +966,8 @@ impl NoiseSuppressor {
             let g_final = if is_silence {
                 MIN_GAIN
             } else {
-                let w_harm = if k >= 2 && g_band >= 0.25 && g_dd_k > 0.90 {
-                    ((g_dd_k - 0.90) / 0.08).clamp(0.0, 1.0)
+                let w_harm = if k >= 2 && g_band >= 0.25 && g_dd_k > 0.78 {
+                    ((g_dd_k - 0.78) / 0.15).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -926,7 +985,11 @@ impl NoiseSuppressor {
         // 9. Inverse 1024-point real FFT, sqrt-Hann synthesis windowing, and 50% Overlap-Add.
         if self
             .fft_inverse
-            .process_with_scratch(&mut self.spec_buf, &mut self.time_buf, &mut self.fft_scratch)
+            .process_with_scratch(
+                &mut self.spec_buf,
+                &mut self.time_buf,
+                &mut self.fft_scratch,
+            )
             .is_err()
         {
             return;
@@ -991,13 +1054,13 @@ impl NoiseSuppressor {
             }
         }
 
-        // Compute tonal-peak-rejected background using asymmetric left/right inter-harmonic valleys
-        // so non-integer-bin harmonic grids (e.g. 160 Hz = 3.41 bins) never leak into noise PSD.
+        // Compute tonal-peak-rejected background for speech-harmonic bins (k >= 6) using
+        // asymmetric left/right inter-harmonic valleys so non-integer-bin harmonic grids
+        // never leak into noise PSD, while k <= 5 tracks steady fan/HVAC hum unless rising
+        // monotonically into a >= 280 Hz speech fundamental (window mainlobe skirt).
         let v_l3 = self.bin_min[1].min(self.bin_min[2]);
-        let v_r3 = self.bin_min[4].min(self.bin_min[5]).min(self.bin_min[6]);
-        let gm_3 = libm::sqrtf(v_l3 * v_r3);
-        let raw_bg_3 = if self.bin_min[3] > 2.2 * gm_3 {
-            gm_3
+        let raw_bg_3 = if self.bin_min[3] > 2.2 * v_l3 && self.bin_min[3] < self.bin_min[4] {
+            v_l3
         } else {
             self.bin_min[3]
         };
@@ -1012,6 +1075,15 @@ impl NoiseSuppressor {
                 (self.bin_min[k].min(slope_cap), 2.00_f32)
             } else if k == 3 {
                 (raw_bg_3, 1.50_f32)
+            } else if k <= 5 {
+                let v_left = self.bin_min[1].min(self.bin_min[2]).min(self.bin_min[3]);
+                let bg = if self.bin_min[k] > 2.2 * v_left && self.bin_min[k] < self.bin_min[k + 1]
+                {
+                    v_left
+                } else {
+                    self.bin_min[k]
+                };
+                (bg, 1.50_f32)
             } else if k + 3 < NUM_BINS {
                 let lo_start = (k - 3).max(1);
                 let mut v_left = self.bin_min[lo_start];
@@ -1030,7 +1102,9 @@ impl NoiseSuppressor {
                 };
                 (bg, 1.45_f32)
             } else {
-                let v_left = self.bin_min[k - 3].min(self.bin_min[k - 2]).min(self.bin_min[k - 1]);
+                let v_left = self.bin_min[k - 3]
+                    .min(self.bin_min[k - 2])
+                    .min(self.bin_min[k - 1]);
                 let bg = if self.bin_min[k] > 2.2 * v_left {
                     v_left
                 } else {
@@ -1298,7 +1372,11 @@ mod tests {
                 *x *= noise_scale;
             }
 
-            let noisy: Vec<f32> = clean.iter().zip(noise.iter()).map(|(&c, &n)| c + n).collect();
+            let noisy: Vec<f32> = clean
+                .iter()
+                .zip(noise.iter())
+                .map(|(&c, &n)| c + n)
+                .collect();
             let mut processed = Vec::with_capacity(total_samples);
 
             for f in 0..num_frames {
@@ -1341,7 +1419,11 @@ mod tests {
                 *x *= noise_scale;
             }
 
-            let noisy: Vec<f32> = clean.iter().zip(noise.iter()).map(|(&c, &n)| c + n).collect();
+            let noisy: Vec<f32> = clean
+                .iter()
+                .zip(noise.iter())
+                .map(|(&c, &n)| c + n)
+                .collect();
             let mut processed = Vec::with_capacity(total_samples);
 
             for f in 0..num_frames {
@@ -1414,6 +1496,10 @@ mod tests {
         assert_eq!(ns.frame_count, 0);
         assert!(ns.ola_tail.iter().all(|&x| x == 0.0));
         assert!(ns.gru_hidden.iter().all(|&x| x == 0.0));
-        assert!(ns.last_band_gains().iter().all(|&g| (g - 1.0).abs() < 1.0e-6));
+        assert!(
+            ns.last_band_gains()
+                .iter()
+                .all(|&g| (g - 1.0).abs() < 1.0e-6)
+        );
     }
 }

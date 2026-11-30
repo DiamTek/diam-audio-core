@@ -75,6 +75,13 @@ pub struct AudioStreamConfig {
     pub sample_rate: u32,
     pub channels: u32,
     pub frames_per_burst: u32,
+    /// Android/AAudio or OS capture hardware device ID (`0` = system default / `AAUDIO_UNSPECIFIED`).
+    pub capture_device_id: i32,
+    /// Android/AAudio or OS render hardware device ID (`0` = system default / `AAUDIO_UNSPECIFIED`).
+    pub render_device_id: i32,
+    /// Request hardware exclusive stream mode (`AUDCLNT_SHAREMODE_EXCLUSIVE` / `AAUDIO_SHARING_MODE_EXCLUSIVE`)
+    /// to bypass OS software audio mixers when available.
+    pub exclusive_mode: bool,
 }
 
 impl Default for AudioStreamConfig {
@@ -83,6 +90,9 @@ impl Default for AudioStreamConfig {
             sample_rate: DEFAULT_SAMPLE_RATE,
             channels: 1,
             frames_per_burst: DEFAULT_FRAMES_PER_BURST,
+            capture_device_id: 0,
+            render_device_id: 0,
+            exclusive_mode: false,
         }
     }
 }
@@ -309,6 +319,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             frames_per_burst: 480,
+            ..Default::default()
         };
         assert_eq!(stereo_cfg.samples_per_burst(), 960);
         assert_eq!(stereo_cfg.validate(), Ok(()));
@@ -317,7 +328,10 @@ mod tests {
             sample_rate: 44_101,
             ..default_cfg
         };
-        assert!(matches!(bad_rate.validate(), Err(IoError::InvalidConfig(_))));
+        assert!(matches!(
+            bad_rate.validate(),
+            Err(IoError::InvalidConfig(_))
+        ));
 
         let bad_channels = AudioStreamConfig {
             channels: 3,

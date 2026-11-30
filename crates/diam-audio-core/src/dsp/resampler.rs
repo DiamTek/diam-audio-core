@@ -30,11 +30,7 @@ const MAX_INTEGRAL_ERR: f64 = MAX_DRIFT_TRIM / DRIFT_KI;
 
 #[inline]
 const fn const_abs(x: f64) -> f64 {
-    if x < 0.0 {
-        -x
-    } else {
-        x
-    }
+    if x < 0.0 { -x } else { x }
 }
 
 #[inline]
@@ -95,11 +91,7 @@ const fn const_bessel_i0(x: f64) -> f64 {
     sum
 }
 
-const fn fill_kaiser_table(
-    table: &mut [[f32; TAPS_PER_PHASE]],
-    cutoff_norm: f64,
-    beta: f64,
-) {
+const fn fill_kaiser_table(table: &mut [[f32; TAPS_PER_PHASE]], cutoff_norm: f64, beta: f64) {
     let inv_i0_beta = 1.0 / const_bessel_i0(beta);
     let half_taps = (TAPS_PER_PHASE / 2) as f64; // 32.0
     let two_fc = 2.0 * cutoff_norm;
@@ -265,7 +257,8 @@ impl PolyphaseResampler {
             return;
         }
         let e_n = fill_error as f64;
-        self.drift_integral = (self.drift_integral + e_n).clamp(-MAX_INTEGRAL_ERR, MAX_INTEGRAL_ERR);
+        self.drift_integral =
+            (self.drift_integral + e_n).clamp(-MAX_INTEGRAL_ERR, MAX_INTEGRAL_ERR);
         let raw_trim = DRIFT_KP * e_n + DRIFT_KI * self.drift_integral;
         self.drift_trim = raw_trim.clamp(-MAX_DRIFT_TRIM, MAX_DRIFT_TRIM);
     }
@@ -288,6 +281,7 @@ impl PolyphaseResampler {
         if out_cap == 0 {
             return 0;
         }
+        let _ftz = crate::dsp::ftz::FtzGuard::enter();
         let step = self.current_step();
         let table = self.coeffs.as_phases();
         let mut out_idx = 0usize;

@@ -1,12 +1,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use diam_audio_core::{
-    DiamPipeline, PipelineConfig, STATUS_MLOCK_ACTIVE, STATUS_MLOCK_DEGRADED,
-    STATUS_PRIVACY_STRICT,
+    DiamPipeline, PipelineConfig, STATUS_MLOCK_ACTIVE, STATUS_MLOCK_DEGRADED, STATUS_PRIVACY_STRICT,
 };
 
 struct CountingAlloc;
@@ -29,9 +28,7 @@ fn check_rt_alloc(kind: &str, size: usize, align: usize) {
         RT_ALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
         IN_RT_SECTION.store(false, Ordering::SeqCst);
         let _ = IN_RT_THREAD.try_with(|flag| flag.set(false));
-        panic!(
-            "FORBIDDEN {kind} inside real-time audio path: size={size}, align={align}"
-        );
+        panic!("FORBIDDEN {kind} inside real-time audio path: size={size}, align={align}");
     }
 }
 
@@ -89,6 +86,7 @@ fn zero_alloc_100k_encode_decode_frames() {
         bitrate_bps: 48_000,
         fixed_packet_bytes: 80,
         privacy_strict: true,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(cfg).expect("pipeline create");
     let flags = pipeline.diag_flags();
@@ -131,8 +129,9 @@ fn zero_alloc_100k_encode_decode_frames() {
             channels: 2,
             frame_ms: 20,
             bitrate_bps: 64_000,
-            fixed_packet_bytes: 120,
+            fixed_packet_bytes: 168,
             privacy_strict: true,
+            bypass_vocal_eq: false,
         },
         PipelineConfig {
             input_sample_rate: 44_100,
@@ -141,6 +140,7 @@ fn zero_alloc_100k_encode_decode_frames() {
             bitrate_bps: 48_000,
             fixed_packet_bytes: 80,
             privacy_strict: true,
+            bypass_vocal_eq: false,
         },
         PipelineConfig {
             input_sample_rate: 16_000,
@@ -149,6 +149,7 @@ fn zero_alloc_100k_encode_decode_frames() {
             bitrate_bps: 24_000,
             fixed_packet_bytes: 80,
             privacy_strict: true,
+            bypass_vocal_eq: false,
         },
     ];
 
@@ -223,7 +224,7 @@ fn near_end_pcm_volatile_zeroized_after_encode() {
 fn constant_size_1000_packets_mixed_speech_and_silence() {
     let _lock = RT_TEST_LOCK.lock().unwrap();
 
-    for &(frame_ms, fixed_bytes) in &[(10_u32, 80_u32), (20_u32, 120_u32)] {
+    for &(frame_ms, fixed_bytes) in &[(10_u32, 80_u32), (20_u32, 160_u32)] {
         let cfg = PipelineConfig {
             input_sample_rate: 48_000,
             channels: 1,
@@ -231,6 +232,7 @@ fn constant_size_1000_packets_mixed_speech_and_silence() {
             bitrate_bps: 48_000,
             fixed_packet_bytes: fixed_bytes,
             privacy_strict: true,
+            bypass_vocal_eq: false,
         };
         let mut pipeline = DiamPipeline::new(cfg).expect("pipeline create");
         let n = cfg.io_samples_per_channel();
@@ -287,6 +289,7 @@ fn pipeline_end_to_end_ultrasonic_cut_and_roundtrip() {
         bitrate_bps: 48_000,
         fixed_packet_bytes: 80,
         privacy_strict: true,
+        bypass_vocal_eq: false,
     };
     let mut pipeline = DiamPipeline::new(cfg).expect("pipeline create");
 
@@ -330,7 +333,10 @@ fn pipeline_end_to_end_ultrasonic_cut_and_roundtrip() {
     let amp_21_5k = goertzel_rms(21_500.0);
     let suppression_db = 20.0 * libm::log10f((amp_1k + 1.0e-12) / (amp_21_5k + 1.0e-12));
 
-    assert!(amp_1k > 0.05, "1 kHz tone should survive round-trip: {amp_1k}");
+    assert!(
+        amp_1k > 0.05,
+        "1 kHz tone should survive round-trip: {amp_1k}"
+    );
     assert!(
         suppression_db > 65.0,
         "21.5 kHz ultrasonic beacon must be suppressed > 65 dB, got {suppression_db:.2} dB (1k={amp_1k}, 21.5k={amp_21_5k})"

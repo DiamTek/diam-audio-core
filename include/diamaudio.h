@@ -31,6 +31,13 @@ typedef enum {
     DIAM_FLAG_PRIVACY_STRICT    = 1u << 4
 } DiamDiagFlags;
 
+typedef enum {
+    DIAM_JITTER_BUFFERING       = 0,
+    DIAM_JITTER_DECODED         = 1,
+    DIAM_JITTER_FEC             = 2,
+    DIAM_JITTER_PLC             = 3
+} DiamJitterOutcome;
+
 /* Returns DIAM_AUDIO_ABI_VERSION so Java FFM / Python ctypes can verify binary compatibility */
 uint32_t diam_abi_version(void);
 
@@ -41,7 +48,7 @@ DiamStatus diam_pipeline_create(
     uint32_t channels,            /* 1 = Mono, 2 = Stereo */
     uint32_t frame_ms,            /* 10 or 20 ms */
     uint32_t bitrate_bps,         /* e.g., 48000 or 64000 */
-    uint32_t fixed_packet_bytes,  /* e.g., 80 (for 10ms) or 120 (for 20ms); 0 = unpadded CBR */
+    uint32_t fixed_packet_bytes,  /* e.g., 80 (for 10ms) or 160 (for 20ms); 0 = unpadded CBR */
     uint8_t  privacy_strict,      /* 1 = enforce DTX=OFF, ultrasonic cut, TPDF dither, zeroize */
     DiamPipeline** out_pipeline
 );
@@ -86,6 +93,50 @@ DiamStatus diam_pipeline_report_buffer_fill(
     DiamPipeline* pipeline,
     size_t current_fill_samples,
     size_t target_fill_samples
+);
+
+/*
+ * Pushes a QUIC datagram packet into the pipeline's arena-backed jitter buffer.
+ * `out_accepted` may be NULL; otherwise receives 1 if buffered or 0 if duplicate/stale/dropped.
+ */
+DiamStatus diam_pipeline_push_jitter_packet(
+    DiamPipeline* pipeline,
+    uint32_t seq,
+    uint32_t timestamp_48k,
+    uint64_t arrival_us,
+    const uint8_t* in_packet,
+    size_t in_packet_len,
+    uint8_t* out_accepted
+);
+
+/*
+ * Pops and decodes the next playout frame from the jitter buffer (using in-band LBRR FEC
+ * before falling back to PLC) and feeds queue fill depth into Stage 5 clock-drift tracking.
+ * `out_outcome` may be NULL; otherwise receives a DiamJitterOutcome value.
+ */
+DiamStatus diam_pipeline_pop_jitter_frame(
+    DiamPipeline* pipeline,
+    float* out_pcm,
+    size_t out_pcm_cap_samples,
+    size_t* out_samples_written,
+    uint32_t* out_outcome
+);
+
+/*
+ * Updates capture and render hardware audio device IDs (0 = unspecified / default)
+ * without resetting cryptographic, DSP filter, or codec state.
+ */
+DiamStatus diam_pipeline_set_audio_route_device_ids(
+    DiamPipeline* pipeline,
+    int32_t capture_device_id,
+    int32_t render_device_id
+);
+
+/* Reads the currently configured capture and render audio route device IDs */
+DiamStatus diam_pipeline_get_audio_route_device_ids(
+    const DiamPipeline* pipeline,
+    int32_t* out_capture_device_id,
+    int32_t* out_render_device_id
 );
 
 /* Resets all filter states and scrubs intermediate scratchpads without reallocating */

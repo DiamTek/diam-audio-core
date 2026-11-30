@@ -5,7 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+description = "Zero-dependency, memory-safe real-time voice DSP & constant-size Opus engine in pure Rust (Opus codec & LBRR FEC)"
+readme = "README.md"
+keywords = ["audio", "opus", "codec", "no-std", "privacy"]
+categories = ["multimedia::audio", "multimedia::encoding", "no-std", "embedded", "cryptography"]
+include = ["src/**", "tests/**", "README.md", "LICENSE", "Cargo.toml"]
 
 [dependencies]
 zeroize.workspace = true

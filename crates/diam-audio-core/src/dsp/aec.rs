@@ -194,11 +194,11 @@ impl AcousticEchoCanceller {
                 &self.x_im[x_off..x_off + NUM_BINS],
             );
 
-            for k in 0..NUM_BINS {
-                let xr = self.x_re[x_off + k];
-                let xi = self.x_im[x_off + k];
-                self.inst_power[k] += xr * xr + xi * xi;
-            }
+            crate::simd::complex_mag_sq_acc(
+                &mut self.inst_power,
+                &self.x_re[x_off..x_off + NUM_BINS],
+                &self.x_im[x_off..x_off + NUM_BINS],
+            );
         }
 
         for k in 0..NUM_BINS {
@@ -261,10 +261,8 @@ impl AcousticEchoCanceller {
         }
 
         // Error spectrum E[k] = D[k] - Y_hat_valid[k] (by linearity of DFT on [480..960]).
-        for k in 0..NUM_BINS {
-            self.e_re[k] = self.d_re[k] - self.y_hat_re[k];
-            self.e_im[k] = self.d_im[k] - self.y_hat_im[k];
-        }
+        crate::simd::sub_slices(&mut self.e_re, &self.d_re, &self.y_hat_re);
+        crate::simd::sub_slices(&mut self.e_im, &self.d_im, &self.y_hat_im);
 
         // 5. Double-Talk Detector (coherence gamma^2 + near-end RMS + cold-start guard).
         let near_sum_sq = crate::simd::sum_sq(near_end);
@@ -312,8 +310,7 @@ impl AcousticEchoCanceller {
 
                 // Constrain partition impulse response to causal [0..FRAME_SIZE] support.
                 for k in 0..NUM_BINS {
-                    self.fft_spec_buf[k] =
-                        Complex::new(self.w_re[w_off + k], self.w_im[w_off + k]);
+                    self.fft_spec_buf[k] = Complex::new(self.w_re[w_off + k], self.w_im[w_off + k]);
                 }
                 self.fft_spec_buf[0].im = 0.0_f32;
                 self.fft_spec_buf[NUM_BINS - 1].im = 0.0_f32;
@@ -340,8 +337,7 @@ impl AcousticEchoCanceller {
 
         // 7. Wiener Residual Echo Suppressor (RES) post-filter.
         for k in 0..NUM_BINS {
-            let y_pow =
-                self.y_hat_re[k] * self.y_hat_re[k] + self.y_hat_im[k] * self.y_hat_im[k];
+            let y_pow = self.y_hat_re[k] * self.y_hat_re[k] + self.y_hat_im[k] * self.y_hat_im[k];
             let d_pow = self.d_re[k] * self.d_re[k] + self.d_im[k] * self.d_im[k];
             let g = (1.0_f32 - RES_BETA * (y_pow / (d_pow + 1.0e-9_f32))).max(RES_MIN_GAIN);
             self.fft_spec_buf[k] = Complex::new(self.e_re[k] * g, self.e_im[k] * g);
@@ -459,7 +455,11 @@ mod tests {
             z ^= z >> 31;
             let u = ((z >> 40) as f32) / 16_777_216.0_f32 * 2.0_f32 - 1.0_f32;
             let env = libm::expf(decay_const * ((n - direct_delay) as f32));
-            let val = if n == direct_delay { 0.45_f32 } else { u * env * 0.08_f32 };
+            let val = if n == direct_delay {
+                0.45_f32
+            } else {
+                u * env * 0.08_f32
+            };
             rir.push(val);
         }
         // Normalize RIR total L2 gain to ~0.65 (-3.7 dB coupling)
@@ -483,7 +483,9 @@ mod tests {
             let h2 = 0.6_f32 * libm::sinf(2.0_f32 * PI * (2.0_f32 * f0_hz) * t + 0.4_f32);
             let h3 = 0.35_f32 * libm::sinf(2.0_f32 * PI * (3.0_f32 * f0_hz) * t + 1.1_f32);
             let h4 = 0.2_f32 * libm::sinf(2.0_f32 * PI * (5.0_f32 * f0_hz) * t + 2.0_f32);
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             let breath = (((state >> 40) as f32) / 16_777_216.0_f32 - 0.5_f32) * 0.15_f32;
             out.push(amp * env * (0.45_f32 * (h1 + h2 + h3 + h4) + breath));
         }
@@ -496,7 +498,9 @@ mod tests {
         let mut state = seed;
         let mut lp = 0.0_f32;
         for _ in 0..len {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             let white = ((state >> 40) as f32) / 16_777_216.0_f32 * 2.0_f32 - 1.0_f32;
             // Gentle speech-shaped low-pass tilt
             lp = 0.35_f32 * lp + 0.65_f32 * white;
@@ -634,7 +638,8 @@ mod tests {
 
         let far = synthetic_speech(total_samples, 0xDEAD_C0DE_1122_3344, 125.0, 0.50);
         let echo = convolve_causal(&far, &rir);
-        let near_speech = synthetic_speech(dt_frames * FRAME_SIZE, 0x5566_7788_99AA_BBCC, 210.0, 0.50);
+        let near_speech =
+            synthetic_speech(dt_frames * FRAME_SIZE, 0x5566_7788_99AA_BBCC, 210.0, 0.50);
 
         let mut near_buf = echo.clone();
         for n in 0..(dt_frames * FRAME_SIZE) {
@@ -726,14 +731,16 @@ mod tests {
         assert!(aec.w_im.iter().all(|&v| v.to_bits() == 0));
         assert!(aec.p_est.iter().all(|&v| v.to_bits() == 0));
         assert!(aec.fft_time_buf.iter().all(|&v| v.to_bits() == 0));
-        assert!(aec
-            .fft_spec_buf
-            .iter()
-            .all(|c| c.re.to_bits() == 0 && c.im.to_bits() == 0));
-        assert!(aec
-            .fft_scratch
-            .iter()
-            .all(|c| c.re.to_bits() == 0 && c.im.to_bits() == 0));
+        assert!(
+            aec.fft_spec_buf
+                .iter()
+                .all(|c| c.re.to_bits() == 0 && c.im.to_bits() == 0)
+        );
+        assert!(
+            aec.fft_scratch
+                .iter()
+                .all(|c| c.re.to_bits() == 0 && c.im.to_bits() == 0)
+        );
         assert!(!aec.is_double_talk());
         assert_eq!(aec.last_coherence(), 0.0_f32);
     }

@@ -1,6 +1,6 @@
 use diam_audio_codec::framing::{ConstantSizePadder, TocByte};
 use diam_audio_codec::range_coder::{RangeDecoder, RangeEncoder};
-use diam_audio_codec::{CodecError, CodecMode, Decoder, Encoder, OpusConfig, MAX_PACKET_BYTES};
+use diam_audio_codec::{CodecError, CodecMode, Decoder, Encoder, MAX_PACKET_BYTES, OpusConfig};
 
 struct SplitMix64 {
     state: u64,
@@ -146,7 +146,9 @@ fn section_3_2_1_and_3_2_5_framing_and_padding() {
             .map(|i| ((i * 73 + 19) & 0xFF) as u8)
             .collect();
         let mut out = vec![0xCC_u8; 1 + payload_len];
-        let written = unpadded.frame_and_pad(toc_base, &payload, &mut out).unwrap();
+        let written = unpadded
+            .frame_and_pad(toc_base, &payload, &mut out)
+            .unwrap();
         assert_eq!(written, 1 + payload_len);
         assert_eq!(out[0] & 0x03, 0);
         let (parsed_toc, depad) = ConstantSizePadder::unframe_and_depad(&out).unwrap();
@@ -171,7 +173,9 @@ fn section_3_2_1_and_3_2_5_framing_and_padding() {
 
     // 3) Code 3 with p = 1 across padding lengths 0, 1, 18, 253, 254, 255, 508, 510, 1000.
     let pad_lengths = [0_usize, 1, 18, 253, 254, 255, 508, 510, 1000];
-    let payload: Vec<u8> = (0..24).map(|i| (i as u8).wrapping_mul(29).wrapping_add(3)).collect();
+    let payload: Vec<u8> = (0..24)
+        .map(|i| (i as u8).wrapping_mul(29).wrapping_add(3))
+        .collect();
 
     for &pad_len in &pad_lengths {
         // Test ConstantSizePadder encoding and decoding for exact trailing zero count.
@@ -553,7 +557,7 @@ fn deterministic_decoder_torture_10000_packets() {
             channels: 1,
             frame_ms: 20,
             bitrate_bps: 48_000,
-            fixed_packet_bytes: 120,
+            fixed_packet_bytes: 128,
             fec: true,
             dtx: false,
             mode: CodecMode::CeltOnly,
@@ -628,12 +632,24 @@ fn deterministic_decoder_torture_10000_packets() {
     }
 
     let valid_tocs = [
-        TocByte::for_config(CodecMode::CeltOnly, 10, false, 0).unwrap().to_byte(),
-        TocByte::for_config(CodecMode::CeltOnly, 10, false, 3).unwrap().to_byte(),
-        TocByte::for_config(CodecMode::CeltOnly, 20, true, 0).unwrap().to_byte(),
-        TocByte::for_config(CodecMode::CeltOnly, 20, true, 3).unwrap().to_byte(),
-        TocByte::for_config(CodecMode::Hybrid, 10, false, 0).unwrap().to_byte(),
-        TocByte::for_config(CodecMode::Hybrid, 20, true, 3).unwrap().to_byte(),
+        TocByte::for_config(CodecMode::CeltOnly, 10, false, 0)
+            .unwrap()
+            .to_byte(),
+        TocByte::for_config(CodecMode::CeltOnly, 10, false, 3)
+            .unwrap()
+            .to_byte(),
+        TocByte::for_config(CodecMode::CeltOnly, 20, true, 0)
+            .unwrap()
+            .to_byte(),
+        TocByte::for_config(CodecMode::CeltOnly, 20, true, 3)
+            .unwrap()
+            .to_byte(),
+        TocByte::for_config(CodecMode::Hybrid, 10, false, 0)
+            .unwrap()
+            .to_byte(),
+        TocByte::for_config(CodecMode::Hybrid, 20, true, 3)
+            .unwrap()
+            .to_byte(),
     ];
 
     let mut rng = SplitMix64::new(0xDEAD_BEEF_CAFE_BABE);
@@ -718,8 +734,14 @@ fn deterministic_decoder_torture_10000_packets() {
             }
         }
 
-        // Periodically exercise PLC path interspersed with malformed packets.
+        // Periodically exercise PLC and decode_fec paths interspersed with malformed packets.
         if iter % 250 == 0 {
+            let _ = Decoder::packet_has_fec(pkt_slice);
+            let _ = if cfg.channels == 2 {
+                dec.decode_fec_planar(pkt_slice, &mut out0[..n], Some(&mut out1[..n]))
+            } else {
+                dec.decode_fec_planar(pkt_slice, &mut out0[..n], None)
+            };
             let plc_res = if cfg.channels == 2 {
                 dec.decode_planar(None, &mut out0[..n], Some(&mut out1[..n]))
             } else {
@@ -731,6 +753,156 @@ fn deterministic_decoder_torture_10000_packets() {
             if cfg.channels == 2 {
                 assert!(out1[..n].iter().all(|s| s.is_finite()));
             }
+        }
+    }
+}
+
+#[test]
+fn section_2_1_5_inband_fec_lbrr_and_constant_size_conformance() {
+    use core::f32::consts::PI;
+
+    for &(frame_ms, fixed_bytes, bitrate) in &[
+        (10_u8, 80_usize, 48_000_u32),
+        (20_u8, 128_usize, 48_000_u32),
+        (20_u8, 160_usize, 48_000_u32),
+        (20_u8, 80_usize, 24_000_u32),
+    ] {
+        let mode = if bitrate <= 32_000 {
+            CodecMode::Hybrid
+        } else {
+            CodecMode::CeltOnly
+        };
+        let cfg = OpusConfig {
+            sample_rate: 48_000,
+            channels: 1,
+            frame_ms,
+            bitrate_bps: bitrate,
+            fixed_packet_bytes: fixed_bytes,
+            fec: true,
+            dtx: false,
+            mode,
+        };
+        let n = cfg.frame_samples();
+        let mut enc = Encoder::new(cfg).unwrap();
+        let mut dec_fec = Decoder::new(cfg).unwrap();
+        let mut dec_plc = Decoder::new(cfg).unwrap();
+
+        let num_frames = 16usize;
+        let mut packets = Vec::with_capacity(num_frames);
+        let mut lengths = Vec::with_capacity(num_frames);
+        let mut src_frames = Vec::with_capacity(num_frames);
+
+        for f in 0..num_frames {
+            let mut pcm = vec![0.0_f32; n];
+            if f >= 4 {
+                let freq = if f < 8 { 500.0_f32 } else { 1_300.0_f32 };
+                for (i, s) in pcm.iter_mut().enumerate().take(n) {
+                    let t = (f * n + i) as f32 / 48_000.0_f32;
+                    // Include an onset transient on frame 4 and steady tone thereafter.
+                    let env = if f == 4 && i < n / 2 {
+                        0.0_f32
+                    } else {
+                        0.5_f32
+                    };
+                    *s = env * libm::sinf(2.0 * PI * freq * t);
+                }
+            }
+            let mut pkt = vec![0_u8; fixed_bytes];
+            let written = enc.encode(&pcm, &mut pkt).unwrap();
+            lengths.push(written);
+            assert_eq!(written, fixed_bytes);
+            if f == 0 {
+                assert_eq!(Decoder::packet_has_fec(&pkt), Ok(false));
+            } else {
+                assert_eq!(Decoder::packet_has_fec(&pkt), Ok(true));
+            }
+            packets.push(pkt);
+            src_frames.push(pcm);
+        }
+
+        // Strict constant packet size invariant: stddev(packet_len) == 0.0
+        let mean_len = lengths.iter().sum::<usize>() as f64 / (lengths.len() as f64);
+        let var_len = lengths
+            .iter()
+            .map(|&l| {
+                let d = (l as f64) - mean_len;
+                d * d
+            })
+            .sum::<f64>()
+            / (lengths.len() as f64);
+        assert_eq!(var_len, 0.0);
+
+        // Single packet drop at frame 8 (right at frequency jump 500 Hz -> 1300 Hz!)
+        let mut out_fec = vec![0.0_f32; n];
+        let mut out_plc = vec![0.0_f32; n];
+        let mut out_fec_all = Vec::with_capacity(num_frames * n);
+        let mut out_plc_all = Vec::with_capacity(num_frames * n);
+        let mut src_all = Vec::with_capacity(num_frames * n);
+
+        for f in 0..num_frames {
+            src_all.extend_from_slice(&src_frames[f]);
+            if f == 8 {
+                let mut ch0_fec = vec![0.0_f32; n];
+                assert_eq!(
+                    dec_fec
+                        .decode_fec_planar(&packets[f + 1], &mut ch0_fec, None)
+                        .unwrap(),
+                    n
+                );
+                assert_eq!(dec_plc.decode(None, &mut out_plc).unwrap(), n);
+                out_fec.copy_from_slice(&ch0_fec);
+            } else {
+                dec_fec.decode(Some(&packets[f]), &mut out_fec).unwrap();
+                dec_plc.decode(Some(&packets[f]), &mut out_plc).unwrap();
+            }
+            assert!(out_fec.iter().all(|v| v.is_finite() && v.abs() < 2.0));
+            assert!(out_plc.iter().all(|v| v.is_finite() && v.abs() < 2.0));
+            out_fec_all.extend_from_slice(&out_fec);
+            out_plc_all.extend_from_slice(&out_plc);
+        }
+
+        // Compare SNR at codec OLA delay (n samples) across lost frame 8 and transition frame 9
+        let eval_start = 8 * n;
+        let eval_end = 10 * n;
+        let mut sig_pow = 0.0_f64;
+        let mut fec_err = 0.0_f64;
+        let mut plc_err = 0.0_f64;
+        for i in eval_start..eval_end {
+            let r = src_all[i] as f64;
+            let df = out_fec_all[i + n] as f64;
+            let dp = out_plc_all[i + n] as f64;
+            sig_pow += r * r;
+            fec_err += (r - df) * (r - df);
+            plc_err += (r - dp) * (r - dp);
+        }
+        let snr_fec = 10.0 * libm::log10((sig_pow + 1.0e-15) / (fec_err + 1.0e-15));
+        let snr_plc = 10.0 * libm::log10((sig_pow + 1.0e-15) / (plc_err + 1.0e-15));
+        assert!(
+            snr_fec > snr_plc,
+            "LBRR conformance failed (frame_ms={frame_ms}, bitrate={bitrate}): LBRR={snr_fec:.2} dB <= PLC={snr_plc:.2} dB"
+        );
+
+        // Verify graceful low-bitrate (< 12 kbps) degradation without overflow
+        let tiny_cfg = OpusConfig {
+            sample_rate: 48_000,
+            channels: 1,
+            frame_ms: 10,
+            bitrate_bps: 8_000,
+            fixed_packet_bytes: 20,
+            fec: true,
+            dtx: false,
+            mode: CodecMode::Hybrid,
+        };
+        let mut tiny_enc = Encoder::new(tiny_cfg).unwrap();
+        let mut tiny_dec = Decoder::new(tiny_cfg).unwrap();
+        let mut tiny_pkt = [0_u8; 20];
+        let tiny_pcm = [0.1_f32; 480];
+        let mut tiny_out = [0.0_f32; 480];
+        for _ in 0..4 {
+            assert_eq!(tiny_enc.encode(&tiny_pcm, &mut tiny_pkt).unwrap(), 20);
+            assert_eq!(Decoder::packet_has_fec(&tiny_pkt), Ok(false));
+            assert_eq!(tiny_dec.decode_fec(&tiny_pkt, &mut tiny_out).unwrap(), 480);
+            assert!(tiny_out.iter().all(|v| v.is_finite()));
         }
     }
 }

@@ -1,7 +1,7 @@
 use zeroize::Zeroize;
 
-use crate::range_coder::{RangeDecoder, RangeEncoder};
 use crate::CodecError;
+use crate::range_coder::{RangeDecoder, RangeEncoder};
 
 /// LP prediction order for the 0–8 kHz SILK hybrid bridge.
 pub const LPC_ORDER: usize = 10;
@@ -75,6 +75,19 @@ fn levinson_durbin_refl(x: &[f32], k_out: &mut [f32; LPC_ORDER]) {
     }
 }
 
+#[inline]
+const fn silk_params_for_bits(max_bits: u32) -> (usize, u32) {
+    if max_bits < 32 {
+        (0, 16)
+    } else if max_bits < 54 {
+        (2, 16)
+    } else if max_bits < 84 {
+        (6, 32)
+    } else {
+        (LPC_ORDER, 64)
+    }
+}
+
 /// Pre-allocated Hybrid low-band (0–8 kHz) LP encoder (`10 ms` / `20 ms`, zero RT allocations).
 pub struct SilkBridgeEncoder {
     samples_16k: usize,
@@ -136,7 +149,7 @@ impl SilkBridgeEncoder {
         padded.zeroize();
 
         // Adapt LPC order & gain resolution to bit budget so tiny packets never overflow.
-        let (lpc_order, gain_levels) = if max_bits < 84 { (6usize, 32_u32) } else { (LPC_ORDER, 64_u32) };
+        let (lpc_order, gain_levels) = silk_params_for_bits(max_bits);
 
         // Order-10 Levinson-Durbin reflection analysis
         levinson_durbin_refl(&self.buf_16k[..n16], &mut self.k_refl);
@@ -278,7 +291,7 @@ impl SilkBridgeDecoder {
             return Err(CodecError::BufferTooSmall);
         }
 
-        let (lpc_order, gain_levels) = if max_bits < 84 { (6usize, 32_u32) } else { (LPC_ORDER, 64_u32) };
+        let (lpc_order, gain_levels) = silk_params_for_bits(max_bits);
         for k_val in self.k_refl.iter_mut().take(lpc_order) {
             let q = dec.decode_uint(32);
             *k_val = (q as f32 / 31.0_f32) * 1.96_f32 - 0.98_f32;

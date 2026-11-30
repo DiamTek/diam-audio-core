@@ -129,6 +129,232 @@ pub(crate) fn process_linux_slice(bridge: &mut SpscBridge, slice: &mut [f32]) ->
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+unsafe fn scrub_raw_bytes_volatile(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `ptr..ptr + len` is exclusively accessible writable memory.
+    unsafe {
+        for i in 0..len {
+            core::ptr::write_volatile(ptr.add(i), 0_u8);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+pub(crate) struct SpaChunk {
+    pub(crate) offset: u32,
+    pub(crate) size: u32,
+    pub(crate) stride: i32,
+    pub(crate) flags: i32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+pub(crate) struct SpaData {
+    pub(crate) type_: u32,
+    pub(crate) flags: u32,
+    pub(crate) fd: i64,
+    pub(crate) mapoffset: u32,
+    pub(crate) maxsize: u32,
+    pub(crate) data: *mut core::ffi::c_void,
+    pub(crate) chunk: *mut SpaChunk,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+pub(crate) struct SpaBuffer {
+    pub(crate) n_metas: u32,
+    pub(crate) n_datas: u32,
+    pub(crate) metas: *mut core::ffi::c_void,
+    pub(crate) datas: *mut SpaData,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+pub(crate) struct PwBuffer {
+    pub(crate) buffer: *mut SpaBuffer,
+    pub(crate) user_data: *mut core::ffi::c_void,
+    pub(crate) size: u64,
+    pub(crate) requested: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+pub(crate) struct SndPcmChannelArea {
+    pub(crate) addr: *mut core::ffi::c_void,
+    pub(crate) first: core::ffi::c_uint,
+    pub(crate) step: core::ffi::c_uint,
+}
+
+/// Processes a dequeued PipeWire `pw_buffer` before `pw_stream_queue_buffer`.
+///
+/// For capture streams, every captured byte across all `spa_data` planes (including
+/// trailing or unaligned bytes) is volatile-zeroized before returning to PipeWire.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) unsafe fn process_pw_buffer(
+    bridge: &mut SpscBridge,
+    pw_buf: *mut PwBuffer,
+    channels: usize,
+    frames_per_burst: usize,
+) {
+    use core::mem::size_of;
+    if pw_buf.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `pw_buf` points to a dequeued PipeWire buffer.
+    let spa_buf = unsafe { (*pw_buf).buffer };
+    if spa_buf.is_null() {
+        return;
+    }
+    // SAFETY: `spa_buf` is valid for the duration of `pw_on_process`.
+    let (n_datas, datas_ptr) = unsafe { ((*spa_buf).n_datas as usize, (*spa_buf).datas) };
+    if n_datas == 0 || datas_ptr.is_null() {
+        return;
+    }
+
+    match bridge.direction() {
+        crate::AudioDirection::Capture => {
+            for plane in 0..n_datas {
+                // SAFETY: `datas_ptr` points to `n_datas` contiguous `SpaData` entries.
+                let data = unsafe { &mut *datas_ptr.add(plane) };
+                if data.data.is_null() {
+                    continue;
+                }
+                if !data.chunk.is_null() {
+                    // SAFETY: `data.chunk` is valid per PipeWire SPA buffer contract.
+                    let chunk = unsafe { &mut *data.chunk };
+                    let offset = (chunk.offset as usize).min(data.maxsize as usize);
+                    let end = offset
+                        .saturating_add(chunk.size as usize)
+                        .min(data.maxsize as usize);
+                    let valid_bytes = end.saturating_sub(offset);
+                    if valid_bytes > 0 {
+                        // SAFETY: `offset..end` lies within `0..data.maxsize`.
+                        let ptr = unsafe { (data.data as *mut u8).add(offset) };
+                        if plane == 0
+                            && valid_bytes >= size_of::<f32>()
+                            && (ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
+                        {
+                            let sample_count = valid_bytes / size_of::<f32>();
+                            // SAFETY: `ptr` is aligned and covers `sample_count` `f32`s.
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(ptr as *mut f32, sample_count)
+                            };
+                            let _ = process_linux_slice(bridge, slice);
+                            let consumed_bytes = sample_count * size_of::<f32>();
+                            if valid_bytes > consumed_bytes {
+                                // SAFETY: Scrub any trailing partial-sample bytes.
+                                unsafe {
+                                    scrub_raw_bytes_volatile(
+                                        ptr.add(consumed_bytes),
+                                        valid_bytes - consumed_bytes,
+                                    );
+                                }
+                            }
+                        } else {
+                            // SAFETY: Scrub unaligned or extra capture plane bytes before queuing back.
+                            unsafe {
+                                scrub_raw_bytes_volatile(ptr, valid_bytes);
+                            }
+                        }
+                    }
+                } else if data.maxsize > 0 {
+                    // SAFETY: No chunk metadata; scrub mapped buffer capacity defensively.
+                    unsafe {
+                        scrub_raw_bytes_volatile(data.data as *mut u8, data.maxsize as usize);
+                    }
+                }
+            }
+        }
+        crate::AudioDirection::Render => {
+            // SAFETY: `datas_ptr` has `n_datas >= 1`.
+            let data = unsafe { &mut *datas_ptr };
+            if !data.data.is_null() && !data.chunk.is_null() {
+                // SAFETY: `data.chunk` is valid.
+                let chunk = unsafe { &mut *data.chunk };
+                let stride = channels.saturating_mul(size_of::<f32>());
+                let max_frames = (data.maxsize as usize).checked_div(stride).unwrap_or(0);
+                // SAFETY: `pw_buf` is valid.
+                let requested = unsafe { (*pw_buf).requested as usize };
+                let target_frames = if requested > 0 {
+                    requested.min(max_frames)
+                } else {
+                    frames_per_burst.min(max_frames)
+                };
+                let sample_count = target_frames.saturating_mul(channels);
+                if sample_count > 0
+                    && (data.data as usize).is_multiple_of(core::mem::align_of::<f32>())
+                {
+                    // SAFETY: `data.data` is `f32`-aligned and holds at least `sample_count` samples.
+                    let slice = unsafe {
+                        core::slice::from_raw_parts_mut(data.data as *mut f32, sample_count)
+                    };
+                    let _ = process_linux_slice(bridge, slice);
+                    chunk.offset = 0;
+                    chunk.size = (sample_count * size_of::<f32>()) as u32;
+                    chunk.stride = stride as i32;
+                } else {
+                    if data.maxsize > 0 {
+                        // SAFETY: Scrub unaligned render buffer so stale data is never played.
+                        unsafe {
+                            scrub_raw_bytes_volatile(data.data as *mut u8, data.maxsize as usize);
+                        }
+                    }
+                    chunk.offset = 0;
+                    chunk.size = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Processes an ALSA `snd_pcm_mmap_begin` region before `snd_pcm_mmap_commit`.
+///
+/// For capture streams, all mapped frames are immediately volatile-zeroized before commit.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) unsafe fn process_alsa_mmap_areas(
+    bridge: &mut SpscBridge,
+    areas: *const SndPcmChannelArea,
+    offset: usize,
+    frames: usize,
+    channels: usize,
+) {
+    use core::mem::size_of;
+    if frames == 0 || areas.is_null() {
+        return;
+    }
+    let expected_step_bits = (channels * size_of::<f32>() * 8) as core::ffi::c_uint;
+    // SAFETY: `areas[0]` describes interleaved channels for `MMAP_INTERLEAVED`.
+    let area0 = unsafe { &*areas };
+    if area0.addr.is_null() || !area0.first.is_multiple_of(8) {
+        return;
+    }
+    let step_bytes = (area0.step as usize) / 8;
+    let byte_offset = (area0.first as usize / 8) + offset.saturating_mul(step_bytes);
+    // SAFETY: `snd_pcm_mmap_begin` grants exclusive access to `[offset..offset+frames]`.
+    let ptr = unsafe { (area0.addr as *mut u8).add(byte_offset) };
+
+    if area0.step == expected_step_bits
+        && (ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
+    {
+        let sample_count = frames.saturating_mul(channels);
+        // SAFETY: `ptr` is `f32`-aligned and spans `sample_count` samples.
+        let slice = unsafe { core::slice::from_raw_parts_mut(ptr as *mut f32, sample_count) };
+        let _ = process_linux_slice(bridge, slice);
+    } else if step_bytes > 0 {
+        let total_bytes = frames.saturating_mul(step_bytes);
+        // SAFETY: Scrub non-standard/unaligned mmap bytes before `snd_pcm_mmap_commit`.
+        unsafe {
+            scrub_raw_bytes_volatile(ptr, total_bytes);
+        }
+    }
+}
+
 /// Requests `SCHED_FIFO` real-time scheduling for the calling thread on Linux.
 #[cfg(target_os = "linux")]
 pub fn request_realtime_sched_fifo(priority: i32) -> Result<(), IoError> {
@@ -168,7 +394,6 @@ mod platform {
     use super::*;
     use crate::AudioDirection;
     use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    use core::mem::size_of;
     use core::panic::AssertUnwindSafe;
     use core::ptr::null_mut;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -209,46 +434,10 @@ mod platform {
     }
 
     #[repr(C)]
-    struct SpaChunk {
-        offset: u32,
-        size: u32,
-        stride: i32,
-        flags: i32,
-    }
-
-    #[repr(C)]
-    struct SpaData {
-        type_: u32,
-        flags: u32,
-        fd: i64,
-        mapoffset: u32,
-        maxsize: u32,
-        data: *mut c_void,
-        chunk: *mut SpaChunk,
-    }
-
-    #[repr(C)]
-    struct SpaBuffer {
-        n_metas: u32,
-        n_datas: u32,
-        metas: *mut c_void,
-        datas: *mut SpaData,
-    }
-
-    #[repr(C)]
-    struct PwBuffer {
-        buffer: *mut SpaBuffer,
-        user_data: *mut c_void,
-        size: u64,
-        requested: u64,
-    }
-
-    #[repr(C)]
     struct PwStreamEvents {
         version: u32,
         destroy: Option<unsafe extern "C" fn(*mut c_void)>,
-        state_changed:
-            Option<unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char)>,
+        state_changed: Option<unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char)>,
         control_info: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_void)>,
         io_changed: Option<unsafe extern "C" fn(*mut c_void, u32, *mut c_void, u32)>,
         param_changed: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_void)>,
@@ -277,14 +466,8 @@ mod platform {
         *const PwStreamEvents,
         *mut c_void,
     ) -> *mut PwStream;
-    type FnPwStreamConnect = unsafe extern "C" fn(
-        *mut PwStream,
-        u32,
-        u32,
-        u32,
-        *mut *const c_void,
-        u32,
-    ) -> c_int;
+    type FnPwStreamConnect =
+        unsafe extern "C" fn(*mut PwStream, u32, u32, u32, *mut *const c_void, u32) -> c_int;
     type FnPwStreamDisconnect = unsafe extern "C" fn(*mut PwStream) -> c_int;
     type FnPwStreamDestroy = unsafe extern "C" fn(*mut PwStream);
     type FnPwStreamDequeueBuffer = unsafe extern "C" fn(*mut PwStream) -> *mut PwBuffer;
@@ -445,56 +628,7 @@ mod platform {
                 if pw_buf.is_null() {
                     return;
                 }
-                let spa_buf = (*pw_buf).buffer;
-                if !spa_buf.is_null() && (*spa_buf).n_datas > 0 && !(*spa_buf).datas.is_null() {
-                    let data = &mut *(*spa_buf).datas;
-                    if !data.data.is_null() && !data.chunk.is_null() {
-                        let chunk = &mut *data.chunk;
-                        match ctx.bridge.direction() {
-                            AudioDirection::Capture => {
-                                let offset = chunk.offset as usize;
-                                let size_bytes = chunk.size as usize;
-                                let end = offset.saturating_add(size_bytes);
-                                if end <= data.maxsize as usize && size_bytes >= size_of::<f32>()
-                                {
-                                    let ptr = (data.data as *mut u8).add(offset);
-                                    if (ptr as usize).is_multiple_of(core::mem::align_of::<f32>()) {
-                                        let sample_count = size_bytes / size_of::<f32>();
-                                        let slice = core::slice::from_raw_parts_mut(
-                                            ptr as *mut f32,
-                                            sample_count,
-                                        );
-                                        let _ = process_linux_slice(&mut ctx.bridge, slice);
-                                    }
-                                }
-                            }
-                            AudioDirection::Render => {
-                                let stride = ctx.channels.saturating_mul(size_of::<f32>());
-                                let max_frames =
-                                    (data.maxsize as usize).checked_div(stride).unwrap_or(0);
-                                let target_frames = if (*pw_buf).requested > 0 {
-                                    ((*pw_buf).requested as usize).min(max_frames)
-                                } else {
-                                    ctx.frames_per_burst.min(max_frames)
-                                };
-                                let sample_count = target_frames.saturating_mul(ctx.channels);
-                                if sample_count > 0
-                                    && (data.data as usize)
-                                        .is_multiple_of(core::mem::align_of::<f32>())
-                                {
-                                    let slice = core::slice::from_raw_parts_mut(
-                                        data.data as *mut f32,
-                                        sample_count,
-                                    );
-                                    let _ = process_linux_slice(&mut ctx.bridge, slice);
-                                    chunk.offset = 0;
-                                    chunk.size = (sample_count * size_of::<f32>()) as u32;
-                                    chunk.stride = stride as i32;
-                                }
-                            }
-                        }
-                    }
-                }
+                process_pw_buffer(&mut ctx.bridge, pw_buf, ctx.channels, ctx.frames_per_burst);
                 let _ = (ctx.queue_buffer)(ctx.stream, pw_buf);
             }
         }));
@@ -529,7 +663,10 @@ mod platform {
     unsafe impl Send for PipeWireBackend {}
 
     impl PipeWireBackend {
-        fn open(config: AudioStreamConfig, bridge: SpscBridge) -> Result<Self, (IoError, SpscBridge)> {
+        fn open(
+            config: AudioStreamConfig,
+            bridge: SpscBridge,
+        ) -> Result<Self, (IoError, SpscBridge)> {
             let syms = match PipeWireSymbols::load() {
                 Ok(s) => std::sync::Arc::new(s),
                 Err(err) => return Err((err, bridge)),
@@ -555,11 +692,7 @@ mod platform {
             if !props.is_null() {
                 // SAFETY: Static NUL-terminated keys/values.
                 unsafe {
-                    let _ = (syms.properties_set)(
-                        props,
-                        c"media.type".as_ptr(),
-                        c"Audio".as_ptr(),
-                    );
+                    let _ = (syms.properties_set)(props, c"media.type".as_ptr(), c"Audio".as_ptr());
                     let category = match bridge.direction() {
                         AudioDirection::Capture => c"Capture".as_ptr(),
                         AudioDirection::Render => c"Playback".as_ptr(),
@@ -570,6 +703,13 @@ mod platform {
                         c"media.role".as_ptr(),
                         c"Communication".as_ptr(),
                     );
+                    if config.exclusive_mode {
+                        let _ = (syms.properties_set)(
+                            props,
+                            c"node.exclusive".as_ptr(),
+                            c"true".as_ptr(),
+                        );
+                    }
                 }
             }
 
@@ -631,20 +771,12 @@ mod platform {
                 AudioDirection::Capture => PW_DIRECTION_INPUT,
                 AudioDirection::Render => PW_DIRECTION_OUTPUT,
             };
-            let flags = PW_STREAM_FLAG_AUTOCONNECT
-                | PW_STREAM_FLAG_MAP_BUFFERS
-                | PW_STREAM_FLAG_RT_PROCESS;
+            let flags =
+                PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
 
             // SAFETY: `stream` and `param_ptr` are valid for the duration of `connect`.
             let rc = unsafe {
-                (syms.stream_connect)(
-                    stream,
-                    direction,
-                    u32::MAX,
-                    flags,
-                    &mut param_ptr,
-                    1,
-                )
+                (syms.stream_connect)(stream, direction, u32::MAX, flags, &mut param_ptr, 1)
             };
             if rc < 0 {
                 let recovered_bridge = unsafe {
@@ -745,25 +877,11 @@ mod platform {
         _private: [u8; 0],
     }
 
-    #[repr(C)]
-    struct SndPcmChannelArea {
-        addr: *mut c_void,
-        first: c_uint,
-        step: c_uint,
-    }
-
     type FnSndPcmOpen =
         unsafe extern "C" fn(*mut *mut SndPcm, *const c_char, c_int, c_int) -> c_int;
     type FnSndPcmClose = unsafe extern "C" fn(*mut SndPcm) -> c_int;
-    type FnSndPcmSetParams = unsafe extern "C" fn(
-        *mut SndPcm,
-        c_int,
-        c_int,
-        c_uint,
-        c_uint,
-        c_int,
-        c_uint,
-    ) -> c_int;
+    type FnSndPcmSetParams =
+        unsafe extern "C" fn(*mut SndPcm, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
     type FnSndPcmSimple = unsafe extern "C" fn(*mut SndPcm) -> c_int;
     type FnSndPcmAvailUpdate = unsafe extern "C" fn(*mut SndPcm) -> c_long;
     type FnSndPcmWait = unsafe extern "C" fn(*mut SndPcm, c_int) -> c_int;
@@ -774,8 +892,7 @@ mod platform {
         *mut c_ulong,
         *mut c_ulong,
     ) -> c_int;
-    type FnSndPcmMmapCommit =
-        unsafe extern "C" fn(*mut SndPcm, c_ulong, c_ulong) -> c_long;
+    type FnSndPcmMmapCommit = unsafe extern "C" fn(*mut SndPcm, c_ulong, c_ulong) -> c_long;
 
     struct AlsaSymbols {
         lib_handle: *mut c_void,
@@ -903,14 +1020,8 @@ mod platform {
 
             let mut pcm: *mut SndPcm = null_mut();
             // SAFETY: Opens the `"default"` ALSA PCM device in non-blocking mode.
-            let open_rc = unsafe {
-                (syms.open)(
-                    &mut pcm,
-                    c"default".as_ptr(),
-                    stream_dir,
-                    SND_PCM_NONBLOCK,
-                )
-            };
+            let open_rc =
+                unsafe { (syms.open)(&mut pcm, c"default".as_ptr(), stream_dir, SND_PCM_NONBLOCK) };
             if open_rc < 0 || pcm.is_null() {
                 return Err(IoError::DeviceOpenFailed(open_rc));
             }
@@ -965,8 +1076,6 @@ mod platform {
                 let _ = (syms.start)(pcm.0);
             }
 
-            let expected_step_bits = (channels * size_of::<f32>() * 8) as c_uint;
-
             while running.load(Ordering::Acquire) {
                 // SAFETY: `pcm.0` is a valid ALSA handle; 50 ms wait avoids busy spinning.
                 let wait_rc = unsafe { (syms.wait)(pcm.0, 50) };
@@ -994,32 +1103,23 @@ mod platform {
                 let mut frames: c_ulong = (avail as usize).min(frames_per_burst) as c_ulong;
 
                 // SAFETY: `areas`, `offset`, and `frames` are valid out-parameters.
-                let begin_rc = unsafe {
-                    (syms.mmap_begin)(pcm.0, &mut areas, &mut offset, &mut frames)
-                };
+                let begin_rc =
+                    unsafe { (syms.mmap_begin)(pcm.0, &mut areas, &mut offset, &mut frames) };
                 if begin_rc < 0 {
                     let _ = unsafe { (syms.recover)(pcm.0, begin_rc, 1) };
                     continue;
                 }
 
                 if frames > 0 && !areas.is_null() {
-                    // SAFETY: `areas[0]` describes interleaved channels for `MMAP_INTERLEAVED`.
-                    let area0 = unsafe { &*areas };
-                    if !area0.addr.is_null()
-                        && area0.step == expected_step_bits
-                        && area0.first.is_multiple_of(8)
-                    {
-                        let byte_offset = (area0.first as usize / 8)
-                            + (offset as usize) * (area0.step as usize / 8);
-                        // SAFETY: `snd_pcm_mmap_begin` grants exclusive access to `[offset..offset+frames]`.
-                        let ptr = unsafe { (area0.addr as *mut u8).add(byte_offset) };
-                        if (ptr as usize).is_multiple_of(core::mem::align_of::<f32>()) {
-                            let sample_count = (frames as usize).saturating_mul(channels);
-                            let slice = unsafe {
-                                core::slice::from_raw_parts_mut(ptr as *mut f32, sample_count)
-                            };
-                            let _ = process_linux_slice(&mut bridge, slice);
-                        }
+                    // SAFETY: `snd_pcm_mmap_begin` grants exclusive access to `[offset..offset+frames]`.
+                    unsafe {
+                        process_alsa_mmap_areas(
+                            &mut bridge,
+                            areas,
+                            offset as usize,
+                            frames as usize,
+                            channels,
+                        );
                     }
                 }
 
@@ -1099,12 +1199,12 @@ mod platform {
             if let Some(syms) = &self.syms
                 && !self.pcm.0.is_null()
             {
-                    // SAFETY: Worker is stopped; close the ALSA PCM handle.
-                    unsafe {
-                        let _ = (syms.close)(self.pcm.0);
-                    }
-                    self.pcm.0 = null_mut();
+                // SAFETY: Worker is stopped; close the ALSA PCM handle.
+                unsafe {
+                    let _ = (syms.close)(self.pcm.0);
                 }
+                self.pcm.0 = null_mut();
+            }
         }
     }
 
@@ -1134,11 +1234,9 @@ mod platform {
         ) -> Result<Self, IoError> {
             config.validate()?;
             let inner = match kind {
-                LinuxBackendKind::PipeWire => {
-                    LinuxBackendInner::PipeWire(
-                        PipeWireBackend::open(config, bridge).map_err(|(err, _)| err)?,
-                    )
-                }
+                LinuxBackendKind::PipeWire => LinuxBackendInner::PipeWire(
+                    PipeWireBackend::open(config, bridge).map_err(|(err, _)| err)?,
+                ),
                 LinuxBackendKind::AlsaMmap => {
                     LinuxBackendInner::Alsa(AlsaMmapBackend::open(config, bridge)?)
                 }
@@ -1262,6 +1360,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             frames_per_burst: 480,
+            ..Default::default()
         };
         let pod = build_spa_audio_format_pod(cfg);
         assert_eq!(core::mem::align_of_val(&pod), 8);
@@ -1304,5 +1403,107 @@ mod tests {
 
         let sched_err = request_realtime_sched_fifo(50).expect_err("expected UnsupportedPlatform");
         assert!(matches!(sched_err, IoError::UnsupportedPlatform(_)));
+    }
+
+    #[test]
+    fn pipewire_spa_buffer_capture_volatile_zeroizes_all_bytes_including_trailing() {
+        let mut arena = ArenaPool::new().expect("ArenaPool::new failed");
+        let (prod, mut cons) = SpscRingBuffer::new_in_arena(&mut arena)
+            .expect("SpscRingBuffer failed")
+            .split();
+
+        let mut bridge = SpscBridge::capture(prod);
+        // 4 aligned floats (16 bytes) + 3 trailing unaligned bytes = 19 valid bytes at offset 4.
+        let mut raw_samples = [0.0_f32; 8];
+        raw_samples[1] = 0.25;
+        raw_samples[2] = -0.5;
+        raw_samples[3] = 0.75;
+        raw_samples[4] = -0.125;
+        let raw_bytes: &mut [u8] =
+            unsafe { core::slice::from_raw_parts_mut(raw_samples.as_mut_ptr() as *mut u8, 32) };
+        raw_bytes[20] = 0xAA;
+        raw_bytes[21] = 0xBB;
+        raw_bytes[22] = 0xCC;
+
+        let mut chunk = SpaChunk {
+            offset: 4,
+            size: 19,
+            stride: 4,
+            flags: 0,
+        };
+        let mut data = SpaData {
+            type_: 0,
+            flags: 0,
+            fd: -1,
+            mapoffset: 0,
+            maxsize: 32,
+            data: raw_bytes.as_mut_ptr() as *mut core::ffi::c_void,
+            chunk: &mut chunk,
+        };
+        let mut spa_buf = SpaBuffer {
+            n_metas: 0,
+            n_datas: 1,
+            metas: core::ptr::null_mut(),
+            datas: &mut data,
+        };
+        let mut pw_buf = PwBuffer {
+            buffer: &mut spa_buf,
+            user_data: core::ptr::null_mut(),
+            size: 0,
+            requested: 0,
+        };
+
+        // SAFETY: All pointers point to stack structures valid for this call.
+        unsafe {
+            process_pw_buffer(&mut bridge, &mut pw_buf, 1, 4);
+        }
+
+        // All 19 captured bytes [4..23] must be volatile-zeroized before queuing back to PipeWire.
+        assert!(raw_bytes[4..23].iter().all(|&b| b == 0));
+        let mut popped = [0.0_f32; 4];
+        assert_eq!(cons.pop_slice(&mut popped), 4);
+        assert_eq!(popped, [0.25, -0.5, 0.75, -0.125]);
+    }
+
+    #[test]
+    fn alsa_mmap_areas_capture_scrubs_aligned_and_unaligned_buffers() {
+        let mut arena = ArenaPool::new().expect("ArenaPool::new failed");
+        let (prod, mut cons) = SpscRingBuffer::new_in_arena(&mut arena)
+            .expect("SpscRingBuffer failed")
+            .split();
+        let mut bridge = SpscBridge::capture(prod);
+
+        let mut dma = [0.0_f32; 8];
+        dma[2] = 0.5;
+        dma[3] = -0.25;
+        dma[4] = 0.125;
+        dma[5] = -0.75;
+        let area = SndPcmChannelArea {
+            addr: dma.as_mut_ptr() as *mut core::ffi::c_void,
+            first: 0,
+            step: 32, // 1 channel * 4 bytes * 8 bits
+        };
+
+        // SAFETY: `dma` spans 8 frames; offset=2, frames=4 is strictly in bounds.
+        unsafe {
+            process_alsa_mmap_areas(&mut bridge, &area, 2, 4, 1);
+        }
+        assert!(dma[2..6].iter().all(|&s| s.to_bits() == 0));
+
+        let mut out = [0.0_f32; 4];
+        assert_eq!(cons.pop_slice(&mut out), 4);
+        assert_eq!(out, [0.5, -0.25, 0.125, -0.75]);
+
+        // Unaligned fallback must still scrub bytes before `snd_pcm_mmap_commit`.
+        let mut unaligned_bytes = [0x5A_u8; 32];
+        let unaligned_area = SndPcmChannelArea {
+            addr: unaligned_bytes[1..].as_mut_ptr() as *mut core::ffi::c_void,
+            first: 0,
+            step: 32,
+        };
+        unsafe {
+            process_alsa_mmap_areas(&mut bridge, &unaligned_area, 0, 4, 1);
+        }
+        assert!(unaligned_bytes[1..17].iter().all(|&b| b == 0));
     }
 }

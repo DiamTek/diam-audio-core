@@ -1,9 +1,9 @@
 use core::f32::consts::FRAC_PI_2;
 use zeroize::Zeroize;
 
-use crate::mdct::MdctProcessor;
-use crate::range_coder::{ilog_u32, RangeDecoder, RangeEncoder};
 use crate::CodecError;
+use crate::mdct::MdctProcessor;
+use crate::range_coder::{RangeDecoder, RangeEncoder, ilog_u32};
 
 /// Number of Fullband CELT frequency bands (`20 Hz` to `20,000 Hz`).
 pub const NUM_EBANDS: usize = 21;
@@ -127,7 +127,11 @@ pub fn pvq_search(x: &[f32], k: usize, pulses: usize, y: &mut [i32]) {
 
         let old_y = y[best_i];
         y[best_i] = old_y + best_sign;
-        let x_best = if x[best_i].is_finite() { x[best_i] } else { 0.0_f32 };
+        let x_best = if x[best_i].is_finite() {
+            x[best_i]
+        } else {
+            0.0_f32
+        };
         xy += (best_sign as f32) * x_best;
         yy += 2.0_f32 * ((old_y * best_sign) as f32) + 1.0_f32;
         used += 1;
@@ -237,6 +241,23 @@ fn normalize_unit_l2(x: &mut [f32]) -> f32 {
 }
 
 #[inline]
+fn max_consumable_pvq_bits(k: usize) -> u32 {
+    if k == 0 {
+        return 0;
+    }
+    if k <= MAX_PVQ_DIM {
+        if k == 8 {
+            // k == 8 splits into 4 + 4 when bits_avail >= 38 (6 theta + 16 + 16 = 38).
+            return 38;
+        }
+        let v = PVQ_V[k][MAX_PVQ_PULSES];
+        return if v <= 1 { 0 } else { ilog_u32(v - 1) };
+    }
+    let k1 = k / 2;
+    6 + max_consumable_pvq_bits(k1) + max_consumable_pvq_bits(k - k1)
+}
+
+#[inline]
 fn compute_pulses_for_bits(k: usize, bits_avail: u32) -> usize {
     if k == 0 || k > MAX_PVQ_DIM || bits_avail < 2 {
         return 0;
@@ -281,10 +302,11 @@ fn allocate_band_bits(
     }
 
     for b in 0..NUM_EBANDS {
-        if coarse_q[b] <= -22 || coarse_q[b] < max_q - 16 {
+        if coarse_q[b] <= -22 || coarse_q[b] < max_q - 10 {
             continue;
         }
-        let w = ((coarse_q[b] + 22).max(1) * 2 + BAND_PRIORITY[b]).max(1);
+        let rel = (coarse_q[b] - (max_q - 11)).max(1);
+        let w = (rel * rel * 2 + BAND_PRIORITY[b]).max(1);
         weights[b] = w;
         weight_sum += w;
     }
@@ -309,14 +331,15 @@ fn allocate_band_bits(
         }
     }
 
-    // Distribute remaining bits proportionally to active bands for PVQ shapes.
+    // Distribute remaining bits proportionally to active bands for PVQ shapes,
+    // capped strictly to the bits each band width can actually consume.
     let mut allocated = 0_u32;
     for b in 0..NUM_EBANDS {
         if weights[b] == 0 {
             continue;
         }
         let width = (EBAND5MS[b + 1] - EBAND5MS[b]) * lm_scale;
-        let max_band_bits = (width as u32) * 7;
+        let max_band_bits = max_consumable_pvq_bits(width);
         let share = ((bits_left as i64 * weights[b] as i64) / weight_sum as i64) as u32;
         let clamped = share.min(max_band_bits);
         pvq_bits[b] = clamped;
@@ -325,29 +348,143 @@ fn allocate_band_bits(
 
     // Waterfill leftover bits into highest-priority active bands.
     let mut extra = bits_left.saturating_sub(allocated);
-    let mut b = 0usize;
-    while extra > 0 && b < NUM_EBANDS {
-        if weights[b] > 0 {
-            let width = (EBAND5MS[b + 1] - EBAND5MS[b]) * lm_scale;
-            let cap = (width as u32) * 7;
-            if pvq_bits[b] < cap {
-                let add = extra.min(6).min(cap - pvq_bits[b]);
-                pvq_bits[b] += add;
-                extra -= add;
+    loop {
+        let mut progressed = false;
+        for b in 0..NUM_EBANDS {
+            if extra == 0 {
+                break;
+            }
+            if weights[b] > 0 {
+                let width = (EBAND5MS[b + 1] - EBAND5MS[b]) * lm_scale;
+                let cap = max_consumable_pvq_bits(width);
+                if pvq_bits[b] < cap {
+                    let add = extra.min(6).min(cap - pvq_bits[b]);
+                    pvq_bits[b] += add;
+                    extra -= add;
+                    progressed = true;
+                }
             }
         }
-        b += 1;
+        if extra == 0 || !progressed {
+            break;
+        }
     }
 
     // Upgrade fine energy precision up to 7 bits/band when surplus bits remain (great for tonal signals).
     if extra > 0 {
-        for pass in 0..4 {
-            let _ = pass;
+        for _pass in 0..4 {
             for b in 0..NUM_EBANDS {
                 if extra == 0 {
                     break;
                 }
                 if weights[b] > 0 && fine_bits[b] < 7 {
+                    fine_bits[b] += 1;
+                    extra -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic LBRR bit allocation across `lbrr_bands`.
+fn allocate_lbrr_bits(
+    coarse_q: &[i32],
+    rem_bits: u32,
+    fine_bits: &mut [u32],
+    pvq_bits: &mut [u32],
+    lm_scale: usize,
+    max_initial_fine: u32,
+) {
+    let nb = coarse_q.len().min(NUM_EBANDS);
+    fine_bits[..nb].fill(0);
+    pvq_bits[..nb].fill(0);
+    if rem_bits < 4 || nb == 0 {
+        return;
+    }
+
+    let mut weights = [0_i32; NUM_EBANDS];
+    let mut weight_sum = 0_i32;
+    let mut max_q = -24_i32;
+    for &q in coarse_q.iter().take(nb) {
+        if q > max_q {
+            max_q = q;
+        }
+    }
+
+    for b in 0..nb {
+        if coarse_q[b] <= -10 || coarse_q[b] < max_q - 5 {
+            continue;
+        }
+        let rel = (coarse_q[b] - (max_q - 6)).max(1);
+        let w = (rel * rel * 3 + BAND_PRIORITY[b]).max(1);
+        weights[b] = w;
+        weight_sum += w;
+    }
+
+    if weight_sum <= 0 {
+        return;
+    }
+
+    let mut bits_left = rem_bits;
+    let max_fine_budget = rem_bits / 5;
+    let mut fine_used = 0_u32;
+    // Prioritize highest-energy bands for initial LBRR fine energy
+    for target_q in (max_q - 5..=max_q).rev() {
+        for b in 0..nb {
+            if weights[b] > 0
+                && coarse_q[b] == target_q
+                && fine_used + max_initial_fine <= max_fine_budget
+            {
+                fine_bits[b] = max_initial_fine;
+                fine_used += max_initial_fine;
+                bits_left -= max_initial_fine;
+            }
+        }
+    }
+
+    let mut allocated = 0_u32;
+    for b in 0..nb {
+        if weights[b] == 0 {
+            continue;
+        }
+        let width = (EBAND5MS[b + 1] - EBAND5MS[b]) * lm_scale;
+        let cap = max_consumable_pvq_bits(width);
+        let share = ((bits_left as i64 * weights[b] as i64) / weight_sum as i64) as u32;
+        let clamped = share.min(cap);
+        pvq_bits[b] = clamped;
+        allocated += clamped;
+    }
+
+    let mut extra = bits_left.saturating_sub(allocated);
+    loop {
+        let mut progressed = false;
+        for b in 0..nb {
+            if extra == 0 {
+                break;
+            }
+            if weights[b] > 0 {
+                let width = (EBAND5MS[b + 1] - EBAND5MS[b]) * lm_scale;
+                let cap = max_consumable_pvq_bits(width);
+                if pvq_bits[b] < cap {
+                    let add = extra.min(4).min(cap - pvq_bits[b]);
+                    pvq_bits[b] += add;
+                    extra -= add;
+                    progressed = true;
+                }
+            }
+        }
+        if extra == 0 || !progressed {
+            break;
+        }
+    }
+
+    if extra > 0 {
+        for _pass in 0..4 {
+            for b in 0..nb {
+                if extra == 0 {
+                    break;
+                }
+                if weights[b] > 0 && fine_bits[b] < 5 {
                     fine_bits[b] += 1;
                     extra -= 1;
                 }
@@ -394,7 +531,8 @@ fn quant_band_encode(
     if k == 0 {
         return;
     }
-    if k <= MAX_PVQ_DIM {
+    let split_k8 = k == 8 && bits_avail >= 38;
+    if k <= MAX_PVQ_DIM && !split_k8 {
         let pulses = compute_pulses_for_bits(k, bits_avail);
         if pulses == 0 {
             fold_unit_band(x, full_spectrum, start_bin, start_bin as u32);
@@ -423,7 +561,15 @@ fn quant_band_encode(
         libm::atan2f(n2, n1).clamp(0.0, FRAC_PI_2)
     };
 
-    let n_theta = if bits_avail >= 16 { 16_u32 } else { 8_u32 };
+    let n_theta = if bits_avail >= 36 {
+        64_u32
+    } else if bits_avail >= 24 {
+        32_u32
+    } else if bits_avail >= 16 {
+        16_u32
+    } else {
+        8_u32
+    };
     let max_idx = n_theta - 1;
     let qtheta = ((theta / FRAC_PI_2) * (max_idx as f32) + 0.5_f32) as u32;
     let qtheta = qtheta.min(max_idx);
@@ -435,13 +581,40 @@ fn quant_band_encode(
 
     let theta_bits = ilog_u32(max_idx);
     let rem = bits_avail.saturating_sub(theta_bits);
-    let bits1 = ((rem as f32) * (cos_t * cos_t) + 0.5_f32) as u32;
-    let bits1 = bits1.min(rem);
-    let bits2 = rem - bits1;
+    let mut bits1 = ((rem as f32) * (cos_t * cos_t) + 0.5_f32) as u32;
+    if qtheta > 0 && qtheta < max_idx {
+        if rem >= 8 {
+            bits1 = bits1.clamp(4, rem - 4);
+        } else if rem >= 4 {
+            bits1 = bits1.clamp(2, rem - 2);
+        } else {
+            bits1 = bits1.min(rem);
+        }
+    } else {
+        bits1 = bits1.min(rem);
+    }
+    let cap1 = max_consumable_pvq_bits(k1);
+    let cap2 = max_consumable_pvq_bits(k - k1);
+    if bits1 > cap1 {
+        bits1 = cap1;
+    }
+    let mut bits2 = rem.saturating_sub(bits1);
+    if bits2 > cap2 {
+        let surplus = bits2 - cap2;
+        bits2 = cap2;
+        bits1 = (bits1 + surplus).min(cap1);
+    }
 
     if qtheta > 0 && qtheta < max_idx {
         quant_band_encode(enc, left, full_spectrum, start_bin, bits1, pvq_scratch);
-        quant_band_encode(enc, right, full_spectrum, start_bin + k1, bits2, pvq_scratch);
+        quant_band_encode(
+            enc,
+            right,
+            full_spectrum,
+            start_bin + k1,
+            bits2,
+            pvq_scratch,
+        );
     } else if qtheta == 0 {
         quant_band_encode(enc, left, full_spectrum, start_bin, rem, pvq_scratch);
         for v in right.iter_mut() {
@@ -474,7 +647,8 @@ fn quant_band_decode(
     if k == 0 {
         return;
     }
-    if k <= MAX_PVQ_DIM {
+    let split_k8 = k == 8 && bits_avail >= 38;
+    if k <= MAX_PVQ_DIM && !split_k8 {
         let pulses = compute_pulses_for_bits(k, bits_avail);
         if pulses == 0 {
             fold_unit_band(out, full_spectrum, start_bin, start_bin as u32);
@@ -492,7 +666,15 @@ fn quant_band_decode(
     }
 
     let k1 = k / 2;
-    let n_theta = if bits_avail >= 16 { 16_u32 } else { 8_u32 };
+    let n_theta = if bits_avail >= 36 {
+        64_u32
+    } else if bits_avail >= 24 {
+        32_u32
+    } else if bits_avail >= 16 {
+        16_u32
+    } else {
+        8_u32
+    };
     let max_idx = n_theta - 1;
     let qtheta = dec.decode_uint(n_theta);
 
@@ -502,14 +684,41 @@ fn quant_band_decode(
 
     let theta_bits = ilog_u32(max_idx);
     let rem = bits_avail.saturating_sub(theta_bits);
-    let bits1 = ((rem as f32) * (cos_t * cos_t) + 0.5_f32) as u32;
-    let bits1 = bits1.min(rem);
-    let bits2 = rem - bits1;
+    let mut bits1 = ((rem as f32) * (cos_t * cos_t) + 0.5_f32) as u32;
+    if qtheta > 0 && qtheta < max_idx {
+        if rem >= 8 {
+            bits1 = bits1.clamp(4, rem - 4);
+        } else if rem >= 4 {
+            bits1 = bits1.clamp(2, rem - 2);
+        } else {
+            bits1 = bits1.min(rem);
+        }
+    } else {
+        bits1 = bits1.min(rem);
+    }
+    let cap1 = max_consumable_pvq_bits(k1);
+    let cap2 = max_consumable_pvq_bits(k - k1);
+    if bits1 > cap1 {
+        bits1 = cap1;
+    }
+    let mut bits2 = rem.saturating_sub(bits1);
+    if bits2 > cap2 {
+        let surplus = bits2 - cap2;
+        bits2 = cap2;
+        bits1 = (bits1 + surplus).min(cap1);
+    }
 
     let (left_slice, right_slice) = out.split_at_mut(k1);
 
     if qtheta > 0 && qtheta < max_idx {
-        quant_band_decode(dec, left_slice, full_spectrum, start_bin, bits1, pvq_scratch);
+        quant_band_decode(
+            dec,
+            left_slice,
+            full_spectrum,
+            start_bin,
+            bits1,
+            pvq_scratch,
+        );
         quant_band_decode(
             dec,
             right_slice,
@@ -545,11 +754,51 @@ fn quant_band_decode(
     }
 }
 
+/// Parses the 1-byte CELT LBRR header from `celt_payload`.
+///
+/// Returns `Ok(None)` when no LBRR payload is embedded, `Ok(Some(lbrr_len))` when
+/// `lbrr_len` bytes of LBRR data precede the primary frame, or `Err(CodecError::CorruptPacket)`
+/// if the header or bounds are invalid.
+pub fn parse_lbrr_header(celt_payload: &[u8]) -> Result<Option<usize>, CodecError> {
+    if celt_payload.len() < 4 {
+        return Err(CodecError::CorruptPacket);
+    }
+    let hdr = celt_payload[0];
+    if hdr == 0x00 {
+        return Ok(None);
+    }
+    if (hdr & 0x80) != 0 && (hdr & 0x60) == 0 {
+        let lbrr_len = (hdr & 0x1F) as usize;
+        if lbrr_len < 4 || 1 + lbrr_len + 4 > celt_payload.len() {
+            return Err(CodecError::CorruptPacket);
+        }
+        return Ok(Some(lbrr_len));
+    }
+    Err(CodecError::CorruptPacket)
+}
+
+#[inline]
+fn lbrr_params_for_len(lbrr_len: usize) -> (usize, u32) {
+    if lbrr_len >= 16 {
+        (14, 4)
+    } else if lbrr_len >= 12 {
+        (12, 4)
+    } else {
+        (8, 3)
+    }
+}
+
 /// 48 kHz Fullband CELT encoder (`10 ms` / `20 ms`, mono / stereo) with zero RT allocations.
 pub struct CeltEncoder {
     channels: usize,
     frame_samples: usize,
     lm_scale: usize,
+    fec_enabled: bool,
+    has_prev_lbrr: bool,
+    prev_lbrr_transient: bool,
+    prev_lbrr_mid_eighths: u32,
+    prev_lbrr_energy: [[f32; NUM_EBANDS]; 2],
+    prev_lbrr_bins: [[f32; MAX_FRAME_SAMPLES]; 2],
     mdct: [MdctProcessor; 2],
     mdct_bins: [[f32; MAX_FRAME_SAMPLES]; 2],
     band_energy: [[f32; NUM_EBANDS]; 2],
@@ -571,6 +820,12 @@ impl CeltEncoder {
             channels: channels as usize,
             frame_samples,
             lm_scale,
+            fec_enabled: true,
+            has_prev_lbrr: false,
+            prev_lbrr_transient: false,
+            prev_lbrr_mid_eighths: 8,
+            prev_lbrr_energy: [[0.0_f32; NUM_EBANDS]; 2],
+            prev_lbrr_bins: [[0.0_f32; MAX_FRAME_SAMPLES]; 2],
             mdct: [
                 MdctProcessor::new(frame_samples)?,
                 MdctProcessor::new(frame_samples)?,
@@ -582,6 +837,171 @@ impl CeltEncoder {
             pvq_bits: [[0; NUM_EBANDS]; 2],
             pvq_scratch: [0; MAX_PVQ_DIM],
         })
+    }
+
+    /// Enables or disables in-band LBRR FEC generation.
+    #[inline]
+    pub fn set_fec(&mut self, enabled: bool) {
+        self.fec_enabled = enabled;
+        if !enabled {
+            self.has_prev_lbrr = false;
+            self.prev_lbrr_energy[0].zeroize();
+            self.prev_lbrr_energy[1].zeroize();
+            self.prev_lbrr_bins[0].zeroize();
+            self.prev_lbrr_bins[1].zeroize();
+        }
+    }
+
+    fn detect_transient(&self, ch0: &[f32], ch1: Option<&[f32]>) -> bool {
+        let sub_len = 120usize;
+        let num_sub = self.frame_samples / sub_len;
+        if num_sub < 2 {
+            return false;
+        }
+        let mut max_e = 0.0_f32;
+        let mut min_e = f32::MAX;
+        let mut sum_e = 0.0_f32;
+
+        for sb in 0..num_sub {
+            let start = sb * sub_len;
+            let end = start + sub_len;
+            let mut e = 0.0_f32;
+            let mut prev0 = ch0[start];
+            for &s in &ch0[start + 1..end] {
+                let d = s - prev0;
+                if d.is_finite() {
+                    e += d * d;
+                }
+                prev0 = s;
+            }
+            if let Some(c1) = ch1 {
+                let mut prev1 = c1[start];
+                for &s in &c1[start + 1..end] {
+                    let d = s - prev1;
+                    if d.is_finite() {
+                        e += d * d;
+                    }
+                    prev1 = s;
+                }
+            }
+            if e > max_e {
+                max_e = e;
+            }
+            if e < min_e {
+                min_e = e;
+            }
+            sum_e += e;
+        }
+
+        let mean_e = sum_e / (num_sub as f32);
+        max_e > 1.0e-5_f32
+            && (max_e > 3.5_f32 * mean_e || (max_e > 10.0_f32 * min_e && max_e > 1.8_f32 * mean_e))
+    }
+
+    fn encode_lbrr(&mut self, lbrr_buf: &mut [u8]) -> Result<(), CodecError> {
+        let lbrr_len = lbrr_buf.len();
+        let (lbrr_bands, q_bits) = lbrr_params_for_len(lbrr_len);
+        let q_levels = 1_u32 << q_bits;
+        let q_step = if q_bits == 4 { 1.0_f32 } else { 2.0_f32 };
+        let coded_bins = EBAND5MS[NUM_EBANDS] * self.lm_scale;
+
+        let mut enc = RangeEncoder::new(lbrr_buf);
+        let total_bits = (lbrr_len as u32) * 8 - 16;
+
+        enc.encode_bit_logp(if self.prev_lbrr_transient { 1 } else { 0 }, 3);
+
+        if self.channels == 2 {
+            enc.encode_uint(self.prev_lbrr_mid_eighths.clamp(4, 7) - 1, 7);
+            let mut mid_pow = 0.0_f32;
+            let mut side_pow = 0.0_f32;
+            for b in 0..NUM_EBANDS {
+                let em = self.prev_lbrr_energy[0][b];
+                let es = self.prev_lbrr_energy[1][b];
+                mid_pow += em * em;
+                side_pow += es * es;
+            }
+            let ratio = libm::sqrtf(side_pow / (mid_pow + 1.0e-12_f32)).clamp(0.0_f32, 1.0_f32);
+            let q_side = ((ratio * 7.0_f32 + 0.5_f32) as u32).min(7);
+            enc.encode_uint(q_side, 8);
+        }
+
+        let mut coarse_lbrr = [-10_i32; NUM_EBANDS];
+        for b in 0..lbrr_bands {
+            let eb = self.prev_lbrr_energy[0][b];
+            let q = if eb <= 1.0e-4_f32 {
+                0_i32
+            } else {
+                let log2_e = libm::log2f(eb);
+                (libm::roundf((log2_e + 10.0_f32) / q_step) as i32).clamp(1, (q_levels - 1) as i32)
+            };
+            enc.encode_uint(q as u32, q_levels);
+            coarse_lbrr[b] = if q == 0 {
+                -10
+            } else {
+                q * (q_step as i32) - 10
+            };
+        }
+
+        // High-band energy summary for bands lbrr_bands..NUM_EBANDS
+        let mut high_sq = 0.0_f32;
+        let high_cnt = (NUM_EBANDS - lbrr_bands).max(1) as f32;
+        for &eb in &self.prev_lbrr_energy[0][lbrr_bands..NUM_EBANDS] {
+            high_sq += eb * eb;
+        }
+        let high_rms = libm::sqrtf(high_sq / high_cnt);
+        let q_high = if high_rms <= 1.0e-4_f32 {
+            0_i32
+        } else {
+            let log2_e = libm::log2f(high_rms);
+            (libm::roundf((log2_e + 10.0_f32) / q_step) as i32).clamp(1, (q_levels - 1) as i32)
+        };
+        enc.encode_uint(q_high as u32, q_levels);
+
+        let rem_bits = total_bits.saturating_sub(enc.tell_bits());
+        let mut lbrr_fine = [0_u32; NUM_EBANDS];
+        let mut lbrr_pvq = [0_u32; NUM_EBANDS];
+        allocate_lbrr_bits(
+            &coarse_lbrr[..lbrr_bands],
+            rem_bits,
+            &mut lbrr_fine[..lbrr_bands],
+            &mut lbrr_pvq[..lbrr_bands],
+            self.lm_scale,
+            if q_bits == 4 { 2 } else { 1 },
+        );
+
+        let half_step = q_step * 0.5_f32;
+        for b in 0..lbrr_bands {
+            let fb = lbrr_fine[b];
+            if fb == 0 {
+                continue;
+            }
+            let eb = self.prev_lbrr_energy[0][b].max(1.0e-7_f32);
+            let log2_e = libm::log2f(eb);
+            let err = (log2_e - (coarse_lbrr[b] as f32)).clamp(-half_step, half_step * 0.999_f32);
+            let levels = 1_u32 << fb;
+            let qf = (((err + half_step) / (2.0_f32 * half_step)) * (levels as f32)) as u32;
+            enc.encode_bits(qf.min(levels - 1), fb);
+        }
+
+        for b in 0..lbrr_bands {
+            let s = EBAND5MS[b] * self.lm_scale;
+            let e = EBAND5MS[b + 1] * self.lm_scale;
+            let width = e - s;
+            let mut band_copy = [0.0_f32; MAX_FRAME_SAMPLES];
+            band_copy[..width].copy_from_slice(&self.prev_lbrr_bins[0][s..e]);
+            quant_band_encode(
+                &mut enc,
+                &mut band_copy[..width],
+                &self.prev_lbrr_bins[0][..coded_bins],
+                s,
+                lbrr_pvq[b],
+                &mut self.pvq_scratch,
+            );
+            band_copy[..width].zeroize();
+        }
+
+        let _ = enc.finish_exact()?;
+        Ok(())
     }
 
     /// Encodes planar 48 kHz `ch0` (and `ch1` if stereo) into `out_payload` up to `target_bytes`,
@@ -602,8 +1022,19 @@ impl CeltEncoder {
             if c1.len() != n {
                 return Err(CodecError::InvalidConfig);
             }
-            self.mdct[0].forward(ch0, &mut self.mdct_bins[0][..n])?;
-            self.mdct[1].forward(c1, &mut self.mdct_bins[1][..n])?;
+        }
+
+        let transient = self.detect_transient(ch0, ch1);
+
+        if self.channels == 2 {
+            let c1 = ch1.ok_or(CodecError::InvalidConfig)?;
+            if transient {
+                self.mdct[0].forward_short(ch0, &mut self.mdct_bins[0][..n])?;
+                self.mdct[1].forward_short(c1, &mut self.mdct_bins[1][..n])?;
+            } else {
+                self.mdct[0].forward(ch0, &mut self.mdct_bins[0][..n])?;
+                self.mdct[1].forward(c1, &mut self.mdct_bins[1][..n])?;
+            }
 
             // Mid/Side transform
             for k in 0..n {
@@ -612,6 +1043,8 @@ impl CeltEncoder {
                 self.mdct_bins[0][k] = 0.5_f32 * (l + r);
                 self.mdct_bins[1][k] = 0.5_f32 * (l - r);
             }
+        } else if transient {
+            self.mdct[0].forward_short(ch0, &mut self.mdct_bins[0][..n])?;
         } else {
             self.mdct[0].forward(ch0, &mut self.mdct_bins[0][..n])?;
         }
@@ -622,8 +1055,6 @@ impl CeltEncoder {
         }
 
         let coded_bins = EBAND5MS[NUM_EBANDS] * self.lm_scale;
-        let mut enc = RangeEncoder::new(&mut out_payload[..target_bytes]);
-        let total_bits = (target_bytes as u32) * 8 - 16;
 
         // Compute true band energies & normalize shapes
         let mut ch_power = [0.0_f32; 2];
@@ -637,6 +1068,39 @@ impl CeltEncoder {
             }
         }
 
+        // Determine LBRR reservation inside target_bytes
+        let min_for_lbrr = if self.channels == 2 { 36usize } else { 24usize };
+        let lbrr_bytes = if self.fec_enabled && self.has_prev_lbrr && target_bytes >= min_for_lbrr {
+            if target_bytes >= 80 {
+                16usize
+            } else if target_bytes >= 40 {
+                12usize
+            } else {
+                8usize
+            }
+        } else {
+            0usize
+        };
+
+        let primary_offset = if lbrr_bytes > 0 {
+            out_payload[0] = 0x80 | (lbrr_bytes as u8);
+            self.encode_lbrr(&mut out_payload[1..1 + lbrr_bytes])?;
+            1 + lbrr_bytes
+        } else {
+            out_payload[0] = 0x00;
+            1usize
+        };
+
+        let primary_bytes = target_bytes - primary_offset;
+        if primary_bytes < 3 {
+            return Err(CodecError::BufferTooSmall);
+        }
+
+        let mut enc = RangeEncoder::new(&mut out_payload[primary_offset..target_bytes]);
+        let total_bits = (primary_bytes as u32 * 8).saturating_sub(16);
+
+        enc.encode_bit_logp(if transient { 1 } else { 0 }, 3);
+
         // Stereo Mid/Side bit split ratio in 1..=7 eighths for Mid
         let mid_eighths = if self.channels == 2 {
             let tot = ch_power[0] + ch_power[1] + 1.0e-12_f32;
@@ -648,17 +1112,37 @@ impl CeltEncoder {
             8
         };
 
-        // Coarse band energy quantization (1.0 in log2 = ~6.02 dB coarse step)
-        for ch in 0..self.channels {
-            let mut pred = -4_i32;
-            for b in 0..NUM_EBANDS {
-                let eb = self.band_energy[ch][b].max(1.0e-7_f32);
-                let log2_e = libm::log2f(eb);
-                let q = (libm::roundf(log2_e) as i32).clamp(-22, 12);
-                let delta = q - pred;
-                enc.encode_laplace(delta, 10_000, 11_000);
-                self.coarse_q[ch][b] = q;
-                pred = q;
+        // Coarse band energy quantization (1.0 in log2 = ~6.02 dB coarse step).
+        // On ultra-low-bitrate frames (< 14 bytes/ch), use fixed-width 6-bit coding
+        // over the budget-fitting low bands so RangeEncoder never overflows.
+        if primary_bytes < 14 * self.channels {
+            let avail = total_bits.saturating_sub(if self.channels == 2 { 4 } else { 1 });
+            let coded_ebands = ((avail / 6) as usize / self.channels).min(NUM_EBANDS);
+            for ch in 0..self.channels {
+                for b in 0..NUM_EBANDS {
+                    if b < coded_ebands {
+                        let eb = self.band_energy[ch][b].max(1.0e-7_f32);
+                        let log2_e = libm::log2f(eb);
+                        let q = (libm::roundf(log2_e) as i32).clamp(-22, 12);
+                        enc.encode_uint((q + 22) as u32, 35);
+                        self.coarse_q[ch][b] = q;
+                    } else {
+                        self.coarse_q[ch][b] = -22;
+                    }
+                }
+            }
+        } else {
+            for ch in 0..self.channels {
+                let mut pred = -4_i32;
+                for b in 0..NUM_EBANDS {
+                    let eb = self.band_energy[ch][b].max(1.0e-7_f32);
+                    let log2_e = libm::log2f(eb);
+                    let q = (libm::roundf(log2_e) as i32).clamp(-22, 12);
+                    let delta = q - pred;
+                    enc.encode_laplace(delta, 10_000, 11_000);
+                    self.coarse_q[ch][b] = q;
+                    pred = q;
+                }
             }
         }
 
@@ -713,9 +1197,21 @@ impl CeltEncoder {
             }
         }
 
-        let written = enc.finish_exact()?;
+        let _ = enc.finish_exact()?;
+
+        if self.fec_enabled {
+            self.prev_lbrr_transient = transient;
+            self.prev_lbrr_mid_eighths = mid_eighths;
+            self.prev_lbrr_energy = self.band_energy;
+            for ch in 0..self.channels {
+                self.prev_lbrr_bins[ch][..coded_bins]
+                    .copy_from_slice(&self.mdct_bins[ch][..coded_bins]);
+            }
+            self.has_prev_lbrr = true;
+        }
+
         self.scrub_scratch();
-        Ok(written)
+        Ok(target_bytes)
     }
 
     #[inline]
@@ -737,15 +1233,20 @@ impl CeltEncoder {
     pub fn reset(&mut self) {
         self.mdct[0].reset();
         self.mdct[1].reset();
+        self.has_prev_lbrr = false;
+        self.prev_lbrr_transient = false;
+        self.prev_lbrr_mid_eighths = 8;
+        self.prev_lbrr_energy[0].zeroize();
+        self.prev_lbrr_energy[1].zeroize();
+        self.prev_lbrr_bins[0].zeroize();
+        self.prev_lbrr_bins[1].zeroize();
         self.scrub_scratch();
     }
 }
 
 impl Zeroize for CeltEncoder {
     fn zeroize(&mut self) {
-        self.mdct[0].zeroize();
-        self.mdct[1].zeroize();
-        self.scrub_scratch();
+        self.reset();
     }
 }
 
@@ -802,7 +1303,42 @@ impl CeltDecoder {
         })
     }
 
-    /// Decodes a CELT payload into planar 48 kHz `ch0` (and `ch1` if stereo).
+    fn synthesize_mdct(
+        &mut self,
+        transient: bool,
+        ch0: &mut [f32],
+        ch1: Option<&mut [f32]>,
+    ) -> Result<(), CodecError> {
+        let n = self.frame_samples;
+        if self.channels == 2 {
+            // Inverse Mid/Side transform
+            for k in 0..n {
+                let m = self.mdct_bins[0][k];
+                let s = self.mdct_bins[1][k];
+                self.mdct_bins[0][k] = m + s;
+                self.mdct_bins[1][k] = m - s;
+            }
+            if transient {
+                self.mdct[0].inverse_short(&self.mdct_bins[0][..n], ch0)?;
+                if let Some(c1) = ch1 {
+                    self.mdct[1].inverse_short(&self.mdct_bins[1][..n], c1)?;
+                }
+            } else {
+                self.mdct[0].inverse(&self.mdct_bins[0][..n], ch0)?;
+                if let Some(c1) = ch1 {
+                    self.mdct[1].inverse(&self.mdct_bins[1][..n], c1)?;
+                }
+            }
+        } else if transient {
+            self.mdct[0].inverse_short(&self.mdct_bins[0][..n], ch0)?;
+        } else {
+            self.mdct[0].inverse(&self.mdct_bins[0][..n], ch0)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes a CELT payload (skipping any embedded LBRR header/side payload) into
+    /// planar 48 kHz `ch0` (and `ch1` if stereo).
     pub fn decode_planar(
         &mut self,
         payload: &[u8],
@@ -819,13 +1355,21 @@ impl CeltDecoder {
                 return Err(CodecError::BufferTooSmall);
             }
         }
-        if payload.len() < 4 {
+
+        let primary_offset = match parse_lbrr_header(payload)? {
+            Some(lbrr_len) => 1 + lbrr_len,
+            None => 1,
+        };
+        let primary_payload = &payload[primary_offset..];
+        if primary_payload.len() < 3 {
             return Err(CodecError::CorruptPacket);
         }
 
         let coded_bins = EBAND5MS[NUM_EBANDS] * self.lm_scale;
-        let mut dec = RangeDecoder::new(payload);
-        let total_bits = (payload.len() as u32) * 8 - 16;
+        let mut dec = RangeDecoder::new(primary_payload);
+        let total_bits = (primary_payload.len() as u32 * 8).saturating_sub(16);
+
+        let transient = dec.decode_bit_logp(3) != 0;
 
         let mid_eighths = if self.channels == 2 {
             dec.decode_uint(7) + 1
@@ -833,13 +1377,28 @@ impl CeltDecoder {
             8
         };
 
-        for ch in 0..self.channels {
-            let mut pred = -4_i32;
-            for slot in self.coarse_q[ch].iter_mut().take(NUM_EBANDS) {
-                let delta = dec.decode_laplace(10_000, 11_000);
-                let q = (pred + delta).clamp(-22, 12);
-                *slot = q;
-                pred = q;
+        if primary_payload.len() < 14 * self.channels {
+            let avail = total_bits.saturating_sub(if self.channels == 2 { 4 } else { 1 });
+            let coded_ebands = ((avail / 6) as usize / self.channels).min(NUM_EBANDS);
+            for ch in 0..self.channels {
+                for (b, slot) in self.coarse_q[ch].iter_mut().enumerate().take(NUM_EBANDS) {
+                    if b < coded_ebands {
+                        let q = (dec.decode_uint(35) as i32) - 22;
+                        *slot = q.clamp(-22, 12);
+                    } else {
+                        *slot = -22;
+                    }
+                }
+            }
+        } else {
+            for ch in 0..self.channels {
+                let mut pred = -4_i32;
+                for slot in self.coarse_q[ch].iter_mut().take(NUM_EBANDS) {
+                    let delta = dec.decode_laplace(10_000, 11_000);
+                    let q = (pred + delta).clamp(-22, 12);
+                    *slot = q;
+                    pred = q;
+                }
             }
         }
 
@@ -895,7 +1454,10 @@ impl CeltDecoder {
                 );
                 let eb = self.band_energy[ch][b];
                 self.last_shape[ch][s..e].copy_from_slice(&band_out[..width]);
-                for (dst, &u) in self.mdct_bins[ch][s..e].iter_mut().zip(band_out[..width].iter()) {
+                for (dst, &u) in self.mdct_bins[ch][s..e]
+                    .iter_mut()
+                    .zip(band_out[..width].iter())
+                {
                     *dst = u * eb;
                 }
                 band_out[..width].zeroize();
@@ -910,23 +1472,180 @@ impl CeltDecoder {
         }
 
         self.plc_loss_streak = 0;
+        self.synthesize_mdct(transient, ch0, ch1)?;
+        self.scrub_scratch();
+        Ok(())
+    }
 
+    /// Decodes an LBRR side payload slice (`&celt_payload[1..1 + lbrr_len]`) to recover
+    /// the lost preceding frame `N-1`, advancing OLA and band-energy state cleanly.
+    pub fn decode_lbrr_planar(
+        &mut self,
+        lbrr_payload: &[u8],
+        ch0: &mut [f32],
+        ch1: Option<&mut [f32]>,
+    ) -> Result<(), CodecError> {
+        let n = self.frame_samples;
+        if ch0.len() != n {
+            return Err(CodecError::BufferTooSmall);
+        }
         if self.channels == 2 {
-            // Inverse Mid/Side transform
-            for k in 0..n {
-                let m = self.mdct_bins[0][k];
-                let s = self.mdct_bins[1][k];
-                self.mdct_bins[0][k] = m + s;
-                self.mdct_bins[1][k] = m - s;
+            let c1 = ch1.as_deref().ok_or(CodecError::InvalidConfig)?;
+            if c1.len() != n {
+                return Err(CodecError::BufferTooSmall);
             }
-            self.mdct[0].inverse(&self.mdct_bins[0][..n], ch0)?;
-            if let Some(c1) = ch1 {
-                self.mdct[1].inverse(&self.mdct_bins[1][..n], c1)?;
-            }
-        } else {
-            self.mdct[0].inverse(&self.mdct_bins[0][..n], ch0)?;
+        }
+        let lbrr_len = lbrr_payload.len();
+        if lbrr_len < 4 {
+            return Err(CodecError::CorruptPacket);
         }
 
+        let (lbrr_bands, q_bits) = lbrr_params_for_len(lbrr_len);
+        let q_levels = 1_u32 << q_bits;
+        let q_step = if q_bits == 4 { 1.0_f32 } else { 2.0_f32 };
+        let coded_bins = EBAND5MS[NUM_EBANDS] * self.lm_scale;
+
+        let mut dec = RangeDecoder::new(lbrr_payload);
+        let total_bits = (lbrr_len as u32 * 8).saturating_sub(16);
+
+        let transient = dec.decode_bit_logp(3) != 0;
+        let q_side = if self.channels == 2 {
+            let _mid_eighths = dec.decode_uint(7) + 1;
+            dec.decode_uint(8)
+        } else {
+            0
+        };
+
+        let mut coarse_lbrr = [-10_i32; NUM_EBANDS];
+        let mut active_lbrr = [false; NUM_EBANDS];
+        for b in 0..lbrr_bands {
+            let q = dec.decode_uint(q_levels) as i32;
+            active_lbrr[b] = q > 0;
+            coarse_lbrr[b] = if q == 0 {
+                -10
+            } else {
+                q * (q_step as i32) - 10
+            };
+        }
+
+        let q_high = dec.decode_uint(q_levels) as i32;
+        let high_eb = if q_high == 0 {
+            0.0_f32
+        } else {
+            libm::exp2f((q_high as f32) * q_step - 10.0_f32)
+        };
+
+        let rem_bits = total_bits.saturating_sub(dec.tell_bits());
+        let mut lbrr_fine = [0_u32; NUM_EBANDS];
+        let mut lbrr_pvq = [0_u32; NUM_EBANDS];
+        allocate_lbrr_bits(
+            &coarse_lbrr[..lbrr_bands],
+            rem_bits,
+            &mut lbrr_fine[..lbrr_bands],
+            &mut lbrr_pvq[..lbrr_bands],
+            self.lm_scale,
+            if q_bits == 4 { 2 } else { 1 },
+        );
+
+        let half_step = q_step * 0.5_f32;
+        for b in 0..lbrr_bands {
+            let fb = lbrr_fine[b];
+            let log2_e = if fb > 0 {
+                let qf = dec.decode_bits(fb);
+                let levels = 1_u32 << fb;
+                let err =
+                    (((qf as f32) + 0.5_f32) / (levels as f32) - 0.5_f32) * (2.0_f32 * half_step);
+                (coarse_lbrr[b] as f32) + err
+            } else {
+                coarse_lbrr[b] as f32
+            };
+            self.band_energy[0][b] = if !active_lbrr[b] {
+                0.0_f32
+            } else {
+                libm::exp2f(log2_e)
+            };
+        }
+        for (offset, dst) in self.band_energy[0][lbrr_bands..NUM_EBANDS]
+            .iter_mut()
+            .enumerate()
+        {
+            let rolloff = libm::powf(0.84_f32, offset as f32);
+            *dst = high_eb * rolloff;
+        }
+
+        self.mdct_bins[0][..n].fill(0.0_f32);
+        for b in 0..lbrr_bands {
+            let s = EBAND5MS[b] * self.lm_scale;
+            let e = EBAND5MS[b + 1] * self.lm_scale;
+            let width = e - s;
+            let mut band_out = [0.0_f32; MAX_FRAME_SAMPLES];
+            quant_band_decode(
+                &mut dec,
+                &mut band_out[..width],
+                &self.mdct_bins[0][..coded_bins],
+                s,
+                lbrr_pvq[b],
+                &mut self.pvq_scratch,
+            );
+            let eb = self.band_energy[0][b];
+            self.last_shape[0][s..e].copy_from_slice(&band_out[..width]);
+            for (dst, &u) in self.mdct_bins[0][s..e]
+                .iter_mut()
+                .zip(band_out[..width].iter())
+            {
+                *dst = u * eb;
+            }
+            band_out[..width].zeroize();
+        }
+
+        if dec.has_error() {
+            self.scrub_scratch();
+            return Err(CodecError::CorruptPacket);
+        }
+
+        for b in lbrr_bands..NUM_EBANDS {
+            let s = EBAND5MS[b] * self.lm_scale;
+            let e = EBAND5MS[b + 1] * self.lm_scale;
+            let width = e - s;
+            let mut band_out = [0.0_f32; MAX_FRAME_SAMPLES];
+            fold_unit_band(
+                &mut band_out[..width],
+                &self.mdct_bins[0][..coded_bins],
+                s,
+                (s as u32) ^ 0x517C_C1B7,
+            );
+            let eb = self.band_energy[0][b];
+            self.last_shape[0][s..e].copy_from_slice(&band_out[..width]);
+            for (dst, &u) in self.mdct_bins[0][s..e]
+                .iter_mut()
+                .zip(band_out[..width].iter())
+            {
+                *dst = u * eb;
+            }
+            band_out[..width].zeroize();
+        }
+        self.last_band_energy[0] = self.band_energy[0];
+
+        if self.channels == 2 {
+            let side_scale = (q_side as f32) / 7.0_f32 * 0.90_f32;
+            self.mdct_bins[1][..n].fill(0.0_f32);
+            for b in 0..NUM_EBANDS {
+                let eb = self.band_energy[0][b] * side_scale;
+                self.band_energy[1][b] = eb;
+                let s = EBAND5MS[b] * self.lm_scale;
+                let e = EBAND5MS[b + 1] * self.lm_scale;
+                for (i, k) in (s..e).enumerate() {
+                    let sign = if (i & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                    let shape = self.last_shape[0][k] * sign;
+                    self.last_shape[1][k] = shape;
+                    self.mdct_bins[1][k] = shape * eb;
+                }
+            }
+            self.last_band_energy[1] = self.band_energy[1];
+        }
+
+        self.plc_loss_streak = 0;
+        self.synthesize_mdct(transient, ch0, ch1)?;
         self.scrub_scratch();
         Ok(())
     }

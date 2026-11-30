@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+description.workspace = true
+publish = false
 
 [lib]
 name = "diamaudio"
@@ -17,7 +20,11 @@ android-jni = []
 io-aaudio = ["dep:diam-audio-io", "diam-audio-io/io-aaudio"]
 
 [dependencies]
-diam-audio-core = { path = "../diam-audio-core" }
-diam-audio-codec = { path = "../diam-audio-codec" }
-diam-audio-io = { path = "../diam-audio-io", optional = true }
+diam-audio-core = { path = "../diam-audio-core", version = "0.1.0" }
+diam-audio-codec = { path = "../diam-audio-codec", version = "0.1.0" }
+diam-audio-io = { path = "../diam-audio-io", version = "0.1.0", optional = true }
 zeroize.workspace = true
+
+[dev-dependencies]
+bytemuck.workspace = true
+diam-audio-io = { path = "../diam-audio-io", version = "0.1.0", features = ["io-aaudio", "io-wasapi", "io-pipewire"] }

@@ -12,7 +12,7 @@ pub mod silk_bridge;
 use core::fmt;
 use zeroize::Zeroize;
 
-use crate::celt::{CeltDecoder, CeltEncoder, MAX_FRAME_SAMPLES};
+use crate::celt::{CeltDecoder, CeltEncoder, MAX_FRAME_SAMPLES, parse_lbrr_header};
 use crate::range_coder::{RangeDecoder, RangeEncoder};
 use crate::silk_bridge::{SilkBridgeDecoder, SilkBridgeEncoder};
 
@@ -124,8 +124,11 @@ impl OpusConfig {
         if self.bitrate_bps < 6_000 || self.bitrate_bps > 510_000 {
             return Err(CodecError::InvalidConfig);
         }
-        if self.fixed_packet_bytes != 0 && self.fixed_packet_bytes < 8 {
-            return Err(CodecError::InvalidConfig);
+        if self.fixed_packet_bytes != 0 {
+            let min_bytes = (self.bitrate_bps as usize * self.frame_ms as usize / 8_000) + 4;
+            if self.fixed_packet_bytes < 8 || self.fixed_packet_bytes < min_bytes {
+                return Err(CodecError::InvalidConfig);
+            }
         }
         if self.fixed_packet_bytes > MAX_PACKET_BYTES {
             return Err(CodecError::InvalidConfig);
@@ -136,11 +139,7 @@ impl OpusConfig {
     /// Number of samples per channel in one frame (`480` or `960`).
     #[inline]
     pub const fn frame_samples(&self) -> usize {
-        if self.frame_ms == 20 {
-            960
-        } else {
-            480
-        }
+        if self.frame_ms == 20 { 960 } else { 480 }
     }
 
     /// Target CBR payload bytes before framing overhead.
@@ -172,7 +171,8 @@ impl Encoder {
     pub fn new(config: OpusConfig) -> Result<Self, CodecError> {
         config.validate()?;
         let padder = ConstantSizePadder::new(config.fixed_packet_bytes)?;
-        let celt = CeltEncoder::new(config.channels, config.frame_ms)?;
+        let mut celt = CeltEncoder::new(config.channels, config.frame_ms)?;
+        celt.set_fec(config.fec);
         let silk = SilkBridgeEncoder::new(config.frame_ms)?;
         Ok(Self {
             config,
@@ -253,6 +253,21 @@ impl Encoder {
     }
 }
 
+#[inline]
+fn hybrid_split(payload: &[u8]) -> Result<(&[u8], &[u8], usize), CodecError> {
+    let silk_budget = (payload.len() / 2)
+        .clamp(8, 24)
+        .min(payload.len().saturating_sub(5));
+    if payload.len() < silk_budget + 5 {
+        return Err(CodecError::CorruptPacket);
+    }
+    Ok((
+        &payload[..silk_budget],
+        &payload[silk_budget..],
+        silk_budget,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_planar_parts(
     config: &OpusConfig,
@@ -280,7 +295,7 @@ fn encode_planar_parts(
             celt.encode_planar(ch0, ch1, &mut payload_scratch[..budget], budget)?
         }
         CodecMode::Hybrid => {
-            let silk_budget = (budget / 2).clamp(8, 24).min(budget.saturating_sub(4));
+            let silk_budget = (budget / 2).clamp(8, 24).min(budget.saturating_sub(5));
             let celt_budget = budget - silk_budget;
             {
                 let mut silk_enc = RangeEncoder::new(&mut payload_scratch[..silk_budget]);
@@ -303,6 +318,17 @@ fn encode_planar_parts(
     let written = padder.frame_and_pad(toc_base, &payload_scratch[..payload_len], out_packet);
     payload_scratch[..budget.min(MAX_PACKET_BYTES)].zeroize();
     written
+}
+
+#[inline]
+fn sanitize_pcm_slice(buf: &mut [f32]) {
+    for s in buf.iter_mut() {
+        *s = if s.is_finite() {
+            s.clamp(-1.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,16 +354,15 @@ fn decode_planar_parts(
         None => {
             if config.mode == CodecMode::Hybrid {
                 let _ = silk.decode_plc(&mut silk_tmp[..n]);
-                celt.decode_plc(ch0, ch1)?;
+                celt.decode_plc(ch0, ch1.as_deref_mut())?;
                 for i in 0..n {
                     ch0[i] = 0.75_f32 * ch0[i] + 0.25_f32 * silk_delay[i];
                     silk_delay[i] = silk_tmp[i];
                 }
                 silk_tmp[..n].zeroize();
             } else {
-                celt.decode_plc(ch0, ch1)?;
+                celt.decode_plc(ch0, ch1.as_deref_mut())?;
             }
-            Ok(())
         }
         Some(pkt) => {
             let (toc, payload) = ConstantSizePadder::unframe_and_depad(pkt)?;
@@ -346,26 +371,72 @@ fn decode_planar_parts(
             }
 
             if toc.is_hybrid() {
-                let silk_budget = (payload.len() / 2)
-                    .clamp(8, 24)
-                    .min(payload.len().saturating_sub(4));
-                if payload.len() < silk_budget + 4 {
-                    return Err(CodecError::CorruptPacket);
-                }
-                let mut silk_dec = RangeDecoder::new(&payload[..silk_budget]);
+                let (silk_slice, celt_slice, silk_budget) = hybrid_split(payload)?;
+                let mut silk_dec = RangeDecoder::new(silk_slice);
                 let max_bits = (silk_budget as u32) * 8 - 8;
                 silk.decode_lowband(&mut silk_dec, &mut silk_tmp[..n], max_bits)?;
-                celt.decode_planar(&payload[silk_budget..], ch0, ch1.as_deref_mut())?;
+                celt.decode_planar(celt_slice, ch0, ch1.as_deref_mut())?;
                 for i in 0..n {
                     ch0[i] = 0.95_f32 * ch0[i] + 0.05_f32 * silk_delay[i];
                     silk_delay[i] = silk_tmp[i];
                 }
                 silk_tmp[..n].zeroize();
             } else {
-                celt.decode_planar(payload, ch0, ch1)?;
+                celt.decode_planar(payload, ch0, ch1.as_deref_mut())?;
+            }
+        }
+    }
+
+    sanitize_pcm_slice(ch0);
+    if let Some(c1) = ch1 {
+        sanitize_pcm_slice(c1);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_fec_planar_parts(
+    config: &OpusConfig,
+    celt: &mut CeltDecoder,
+    silk: &mut SilkBridgeDecoder,
+    silk_delay: &mut [f32; MAX_FRAME_SAMPLES],
+    silk_tmp: &mut [f32; MAX_FRAME_SAMPLES],
+    next_packet: &[u8],
+    ch0: &mut [f32],
+    mut ch1: Option<&mut [f32]>,
+) -> Result<(), CodecError> {
+    let n = config.frame_samples();
+    if ch0.len() != n {
+        return Err(CodecError::BufferTooSmall);
+    }
+    if config.channels == 2 && ch1.as_deref().is_none_or(|c| c.len() != n) {
+        return Err(CodecError::BufferTooSmall);
+    }
+
+    let (toc, payload) = ConstantSizePadder::unframe_and_depad(next_packet)?;
+    if toc.frame_ms()? != config.frame_ms || toc.stereo != (config.channels == 2) {
+        return Err(CodecError::CorruptPacket);
+    }
+
+    let celt_slice = if toc.is_hybrid() {
+        hybrid_split(payload)?.1
+    } else {
+        payload
+    };
+
+    match parse_lbrr_header(celt_slice)? {
+        Some(lbrr_len) => {
+            celt.decode_lbrr_planar(&celt_slice[1..1 + lbrr_len], ch0, ch1.as_deref_mut())?;
+            if toc.is_hybrid() {
+                silk_delay[..n].copy_from_slice(ch0);
+            }
+            sanitize_pcm_slice(ch0);
+            if let Some(c1) = ch1 {
+                sanitize_pcm_slice(c1);
             }
             Ok(())
         }
+        None => decode_planar_parts(config, celt, silk, silk_delay, silk_tmp, None, ch0, ch1),
     }
 }
 
@@ -470,6 +541,76 @@ impl Decoder {
         Ok(self.config.frame_samples())
     }
 
+    /// Returns `true` if `packet` contains an RFC 6716 Section 2.1.5 in-band LBRR FEC payload.
+    pub fn packet_has_fec(packet: &[u8]) -> Result<bool, CodecError> {
+        let (toc, payload) = ConstantSizePadder::unframe_and_depad(packet)?;
+        let celt_slice = if toc.is_hybrid() {
+            hybrid_split(payload)?.1
+        } else {
+            payload
+        };
+        Ok(parse_lbrr_header(celt_slice)?.is_some())
+    }
+
+    /// Recovers lost frame `N-1` from the in-band LBRR payload embedded inside `next_packet`
+    /// (frame `N`), advancing OLA and decoder energy state cleanly. Falls back to PLC if
+    /// `next_packet` carries no LBRR payload.
+    pub fn decode_fec(
+        &mut self,
+        next_packet: &[u8],
+        out_pcm: &mut [f32],
+    ) -> Result<usize, CodecError> {
+        let n = self.config.frame_samples();
+        let ch = self.config.channels as usize;
+        if out_pcm.len() < n * ch {
+            return Err(CodecError::BufferTooSmall);
+        }
+
+        if ch == 1 {
+            self.decode_fec_planar(next_packet, &mut out_pcm[..n], None)?;
+        } else {
+            let (left, right) = self.planar_scratch.split_at_mut(1);
+            decode_fec_planar_parts(
+                &self.config,
+                &mut self.celt,
+                &mut self.silk,
+                &mut self.silk_delay,
+                &mut self.silk_tmp,
+                next_packet,
+                &mut left[0][..n],
+                Some(&mut right[0][..n]),
+            )?;
+            for i in 0..n {
+                out_pcm[2 * i] = left[0][i];
+                out_pcm[2 * i + 1] = right[0][i];
+            }
+            self.planar_scratch[0].zeroize();
+            self.planar_scratch[1].zeroize();
+        }
+        Ok(n * ch)
+    }
+
+    /// Planar variant of [`Decoder::decode_fec`], writing recovered frame `N-1` into `ch0`
+    /// (and `ch1` if stereo) and returning samples per channel.
+    pub fn decode_fec_planar(
+        &mut self,
+        next_packet: &[u8],
+        ch0: &mut [f32],
+        ch1: Option<&mut [f32]>,
+    ) -> Result<usize, CodecError> {
+        decode_fec_planar_parts(
+            &self.config,
+            &mut self.celt,
+            &mut self.silk,
+            &mut self.silk_delay,
+            &mut self.silk_tmp,
+            next_packet,
+            ch0,
+            ch1,
+        )?;
+        Ok(self.config.frame_samples())
+    }
+
     /// Resets decoder overlap, PLC history, and scratchpads without reallocating.
     pub fn reset(&mut self) {
         self.celt.reset();
@@ -500,7 +641,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::f32::consts::PI;
 
-    use crate::celt::{cwrsi, icwrs, pvq_search, PVQ_V};
+    use crate::celt::{PVQ_V, cwrsi, icwrs, pvq_search};
     use crate::mdct::MdctProcessor;
     use crate::range_coder::{RangeDecoder, RangeEncoder};
 
@@ -604,7 +745,9 @@ mod tests {
             assert_eq!(cwrsi(&y, k, p), idx);
         }
 
-        let x = [0.6_f32, -0.5_f32, 0.3_f32, 0.1_f32, -0.4_f32, 0.2_f32, 0.0_f32, -0.1_f32];
+        let x = [
+            0.6_f32, -0.5_f32, 0.3_f32, 0.1_f32, -0.4_f32, 0.2_f32, 0.0_f32, -0.1_f32,
+        ];
         let mut q = [0_i32; 8];
         pvq_search(&x, 8, 14, &mut q);
         let l1: usize = q.iter().map(|v| v.unsigned_abs() as usize).sum();
@@ -658,7 +801,9 @@ mod tests {
                 if payload_len > target - 3 && payload_len != target - 1 {
                     continue;
                 }
-                let payload: Vec<u8> = (0..payload_len).map(|i| (i as u8).wrapping_mul(37)).collect();
+                let payload: Vec<u8> = (0..payload_len)
+                    .map(|i| (i as u8).wrapping_mul(37))
+                    .collect();
                 let mut pkt = vec![0xAA_u8; target];
                 let written = padder.frame_and_pad(toc, &payload, &mut pkt).unwrap();
                 assert_eq!(written, target);
@@ -677,7 +822,9 @@ mod tests {
             code: 3,
         };
         let padder80 = ConstantSizePadder::new(80).unwrap();
-        padder80.frame_and_pad(toc29, &[1, 2, 3, 4], &mut pkt29).unwrap();
+        padder80
+            .frame_and_pad(toc29, &[1, 2, 3, 4], &mut pkt29)
+            .unwrap();
         let (parsed, depad) = ConstantSizePadder::unframe_and_depad(&pkt29).unwrap();
         assert_eq!(parsed.config, 29);
         assert_eq!(depad, &[1, 2, 3, 4]);
@@ -694,7 +841,7 @@ mod tests {
 
     #[test]
     fn opus_roundtrip_1khz_sine_and_synthetic_speech_and_plc() {
-        for &(frame_ms, fixed_bytes, bitrate) in &[(10_u8, 80_usize, 48_000_u32), (20, 120, 48_000)]
+        for &(frame_ms, fixed_bytes, bitrate) in &[(10_u8, 80_usize, 48_000_u32), (20, 128, 48_000)]
         {
             let cfg = OpusConfig {
                 sample_rate: 48_000,
@@ -850,5 +997,266 @@ mod tests {
             snr_h > 8.0 && corr_h > 0.85,
             "hybrid mode failed: SNR={snr_h:.2}, corr={corr_h:.4}"
         );
+    }
+
+    #[test]
+    fn config_validate_rejects_undersized_20ms_containers() {
+        let bad_48k_120b = OpusConfig {
+            frame_ms: 20,
+            bitrate_bps: 48_000,
+            fixed_packet_bytes: 120,
+            ..OpusConfig::default()
+        };
+        assert_eq!(bad_48k_120b.validate(), Err(CodecError::InvalidConfig));
+        assert!(Encoder::new(bad_48k_120b).is_err());
+
+        let bad_96k_160b = OpusConfig {
+            frame_ms: 20,
+            bitrate_bps: 96_000,
+            fixed_packet_bytes: 160,
+            ..OpusConfig::default()
+        };
+        assert_eq!(bad_96k_160b.validate(), Err(CodecError::InvalidConfig));
+        assert!(Decoder::new(bad_96k_160b).is_err());
+
+        let min_48k_124b = OpusConfig {
+            frame_ms: 20,
+            bitrate_bps: 48_000,
+            fixed_packet_bytes: 124,
+            ..OpusConfig::default()
+        };
+        assert!(min_48k_124b.validate().is_ok());
+
+        let min_96k_244b = OpusConfig {
+            frame_ms: 20,
+            bitrate_bps: 96_000,
+            fixed_packet_bytes: 244,
+            ..OpusConfig::default()
+        };
+        assert!(min_96k_244b.validate().is_ok());
+    }
+
+    #[test]
+    fn mdct_long_short_transition_ola_energy_conservation() {
+        for &n in &[480usize, 960usize] {
+            let mut fwd = MdctProcessor::new(n).expect("mdct");
+            let mut inv = MdctProcessor::new(n).expect("imdct");
+            let mut mdct = vec![0.0_f32; n];
+            let mut input_all = Vec::new();
+            let mut output_all = Vec::new();
+
+            for frame_idx in 0..10 {
+                let mut frame = vec![0.0_f32; n];
+                for (i, sample) in frame.iter_mut().enumerate().take(n) {
+                    let t = (frame_idx * n + i) as f32 / 48_000.0_f32;
+                    *sample = 0.45_f32 * libm::sinf(2.0 * PI * 750.0 * t)
+                        + 0.25_f32 * libm::cosf(2.0 * PI * 2_100.0 * t);
+                }
+                input_all.extend_from_slice(&frame);
+                let use_short = (frame_idx % 2) == 1;
+                if use_short {
+                    fwd.forward_short(&frame, &mut mdct).unwrap();
+                } else {
+                    fwd.forward(&frame, &mut mdct).unwrap();
+                }
+
+                // Verify Parseval energy conservation on steady frames
+                if frame_idx >= 2 {
+                    let mdct_e: f32 = mdct.iter().map(|x| x * x).sum();
+                    assert!(mdct_e.is_finite() && mdct_e > 1.0);
+                }
+
+                let mut rec = vec![0.0_f32; n];
+                if use_short {
+                    inv.inverse_short(&mdct, &mut rec).unwrap();
+                } else {
+                    inv.inverse(&mdct, &mut rec).unwrap();
+                }
+                output_all.extend_from_slice(&rec);
+            }
+
+            let len = input_all.len() - n;
+            let (snr, corr) = compute_snr_and_corr(&input_all[n..len], &output_all[2 * n..len + n]);
+            assert!(
+                snr > 60.0 && corr > 0.999_9,
+                "MDCT long/short transition N={n} failed: SNR={snr:.2} dB, corr={corr:.6}"
+            );
+        }
+    }
+
+    fn measure_roundtrip_snr_corr(cfg: OpusConfig, speech: bool) -> (f32, f32) {
+        let n = cfg.frame_samples();
+        let num_frames = if cfg.frame_ms == 10 { 32 } else { 16 };
+        let mut enc = Encoder::new(cfg).unwrap();
+        let mut dec = Decoder::new(cfg).unwrap();
+        let mut pkt = vec![0_u8; cfg.fixed_packet_bytes];
+        let mut src = Vec::with_capacity(num_frames * n);
+        let mut out_all = Vec::with_capacity(num_frames * n);
+
+        for f in 0..num_frames {
+            let mut frame = vec![0.0_f32; n];
+            for (i, sample) in frame.iter_mut().enumerate().take(n) {
+                let t = (f * n + i) as f32 / 48_000.0_f32;
+                *sample = if speech {
+                    0.35_f32 * libm::sinf(2.0 * PI * 180.0 * t)
+                        + 0.25_f32 * libm::sinf(2.0 * PI * 540.0 * t)
+                        + 0.15_f32 * libm::sinf(2.0 * PI * 1_260.0 * t)
+                        + 0.08_f32 * libm::sinf(2.0 * PI * 2_400.0 * t)
+                } else {
+                    0.5_f32 * libm::sinf(2.0 * PI * 1_000.0 * t)
+                };
+            }
+            src.extend_from_slice(&frame);
+            let w = enc.encode(&frame, &mut pkt).unwrap();
+            assert_eq!(w, cfg.fixed_packet_bytes);
+            let mut dec_f = vec![0.0_f32; n];
+            dec.decode(Some(&pkt), &mut dec_f).unwrap();
+            out_all.extend_from_slice(&dec_f);
+        }
+
+        best_aligned_snr_and_corr(&src, &out_all, n + 64)
+    }
+
+    #[test]
+    fn twenty_ms_fidelity_matches_or_exceeds_ten_ms() {
+        let cfg_10 = OpusConfig {
+            frame_ms: 10,
+            bitrate_bps: 48_000,
+            fixed_packet_bytes: 80,
+            ..OpusConfig::default()
+        };
+        let cfg_20 = OpusConfig {
+            frame_ms: 20,
+            bitrate_bps: 48_000,
+            fixed_packet_bytes: 160,
+            ..OpusConfig::default()
+        };
+
+        let (snr10_sine, corr10_sine) = measure_roundtrip_snr_corr(cfg_10, false);
+        let (snr20_sine, corr20_sine) = measure_roundtrip_snr_corr(cfg_20, false);
+        let (snr10_speech, corr10_speech) = measure_roundtrip_snr_corr(cfg_10, true);
+        let (snr20_speech, corr20_speech) = measure_roundtrip_snr_corr(cfg_20, true);
+        assert!(
+            snr20_sine + 0.25 >= snr10_sine && corr20_sine + 0.002 >= corr10_sine,
+            "20 ms sine parity failed: 10ms=({snr10_sine:.2} dB, {corr10_sine:.5}), 20ms=({snr20_sine:.2} dB, {corr20_sine:.5})"
+        );
+        assert!(
+            snr20_speech + 0.25 >= snr10_speech && corr20_speech + 0.002 >= corr10_speech,
+            "20 ms speech parity failed: 10ms=({snr10_speech:.2} dB, {corr10_speech:.5}), 20ms=({snr20_speech:.2} dB, {corr20_speech:.5})"
+        );
+    }
+
+    #[test]
+    fn lbrr_in_band_fec_recovery_outperforms_plc_and_preserves_constant_size() {
+        for &(frame_ms, fixed_bytes, channels) in &[
+            (10_u8, 80_usize, 1_u8),
+            (20_u8, 160_usize, 1_u8),
+            (20_u8, 240_usize, 2_u8),
+        ] {
+            let cfg = OpusConfig {
+                sample_rate: 48_000,
+                channels,
+                frame_ms,
+                bitrate_bps: if channels == 2 { 64_000 } else { 48_000 },
+                fixed_packet_bytes: fixed_bytes,
+                fec: true,
+                dtx: false,
+                mode: CodecMode::CeltOnly,
+            };
+            let n = cfg.frame_samples();
+            let ch = channels as usize;
+            let mut enc = Encoder::new(cfg).unwrap();
+            let mut dec_lbrr = Decoder::new(cfg).unwrap();
+            let mut dec_plc = Decoder::new(cfg).unwrap();
+
+            // Dynamic signal (pitch shift / frequency sweep across frames) so LBRR beats stale PLC.
+            let num_frames = 20usize;
+            let mut packets = Vec::with_capacity(num_frames);
+            let mut src_frames = Vec::with_capacity(num_frames);
+
+            for f in 0..num_frames {
+                let mut frame = vec![0.0_f32; n * ch];
+                let freq = if f < 8 { 440.0_f32 } else { 1_120.0_f32 };
+                for i in 0..n {
+                    let t = (f * n + i) as f32 / 48_000.0_f32;
+                    let s = 0.45_f32 * libm::sinf(2.0 * PI * freq * t)
+                        + 0.20_f32 * libm::sinf(2.0 * PI * (2.0 * freq) * t);
+                    if ch == 1 {
+                        frame[i] = s;
+                    } else {
+                        frame[2 * i] = s;
+                        frame[2 * i + 1] = 0.6_f32 * s;
+                    }
+                }
+                let mut pkt = vec![0_u8; fixed_bytes];
+                let written = enc.encode(&frame, &mut pkt).unwrap();
+                assert_eq!(written, fixed_bytes);
+                if f == 0 {
+                    assert!(!Decoder::packet_has_fec(&pkt).unwrap());
+                } else {
+                    assert!(Decoder::packet_has_fec(&pkt).unwrap());
+                }
+                packets.push(pkt);
+                src_frames.push(frame);
+            }
+
+            // Drop alternating frames (e.g. frames 9, 11, 13, 15) right after pitch jump at frame 8.
+            let mut out_lbrr = Vec::new();
+            let mut out_plc = Vec::new();
+            let mut ref_all = Vec::new();
+            let mut buf_lbrr = vec![0.0_f32; n * ch];
+            let mut buf_plc = vec![0.0_f32; n * ch];
+
+            for f in 0..num_frames {
+                ref_all.extend_from_slice(&src_frames[f]);
+                let is_dropped = matches!(f, 9 | 11 | 13 | 15);
+                if is_dropped {
+                    // Recover lost frame f using LBRR from packet f+1 vs blind PLC.
+                    let fec_n = dec_lbrr.decode_fec(&packets[f + 1], &mut buf_lbrr).unwrap();
+                    assert_eq!(fec_n, n * ch);
+                    let plc_n = dec_plc.decode(None, &mut buf_plc).unwrap();
+                    assert_eq!(plc_n, n * ch);
+                } else {
+                    dec_lbrr.decode(Some(&packets[f]), &mut buf_lbrr).unwrap();
+                    dec_plc.decode(Some(&packets[f]), &mut buf_plc).unwrap();
+                }
+                out_lbrr.extend_from_slice(&buf_lbrr);
+                out_plc.extend_from_slice(&buf_plc);
+            }
+
+            let eval_start = 8 * n * ch;
+            let eval_end = (num_frames - 2) * n * ch;
+            let (snr_lbrr, _) = best_aligned_snr_and_corr(
+                &ref_all[eval_start..eval_end],
+                &out_lbrr[eval_start..],
+                n * ch + 64,
+            );
+            let (snr_plc, _) = best_aligned_snr_and_corr(
+                &ref_all[eval_start..eval_end],
+                &out_plc[eval_start..],
+                n * ch + 64,
+            );
+            assert!(
+                snr_lbrr > snr_plc,
+                "LBRR must beat PLC for frame_ms={frame_ms}, ch={channels}: LBRR={snr_lbrr:.2} dB, PLC={snr_plc:.2} dB"
+            );
+
+            // Verify fallback to PLC when fec == false
+            let no_fec_cfg = OpusConfig { fec: false, ..cfg };
+            let mut enc_nofec = Encoder::new(no_fec_cfg).unwrap();
+            let mut dec_nofec = Decoder::new(no_fec_cfg).unwrap();
+            let mut pkt_nofec = vec![0_u8; fixed_bytes];
+            for src_frame in src_frames.iter().take(3) {
+                assert_eq!(
+                    enc_nofec.encode(src_frame, &mut pkt_nofec).unwrap(),
+                    fixed_bytes
+                );
+                assert!(!Decoder::packet_has_fec(&pkt_nofec).unwrap());
+            }
+            assert_eq!(
+                dec_nofec.decode_fec(&pkt_nofec, &mut buf_lbrr).unwrap(),
+                n * ch
+            );
+        }
     }
 }

@@ -5,17 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+description = "Zero-dependency, memory-safe real-time voice DSP & constant-size Opus engine in pure Rust (CLI)"
+readme = "README.md"
+keywords = ["audio", "dsp", "opus", "privacy", "cli"]
+categories = ["multimedia::audio", "command-line-utilities", "cryptography"]
+include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 
 [[bin]]
 name = "diam-audio"
 path = "src/main.rs"
 
 [dependencies]
-diam-audio-core = { path = "../diam-audio-core" }
-diam-audio-codec = { path = "../diam-audio-codec" }
-diam-audio-ffi = { path = "../diam-audio-ffi" }
-diam-audio-io = { path = "../diam-audio-io", features = ["io-aaudio", "io-wasapi", "io-pipewire"] }
+diam-audio-core = { path = "../diam-audio-core", version = "0.1.0" }
+diam-audio-codec = { path = "../diam-audio-codec", version = "0.1.0" }
+diam-audio-io = { path = "../diam-audio-io", version = "0.1.0", features = ["io-aaudio", "io-wasapi", "io-pipewire"] }
 clap.workspace = true
 hound.workspace = true
 zeroize.workspace = true

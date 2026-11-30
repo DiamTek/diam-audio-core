@@ -1,86 +1,59 @@
 # Security & Privacy Policy
 
-`diam-audio-core` is engineered for hostile network and endpoint environments where adversaries may inspect network metadata, capture endpoint RAM, inject ultrasonic tracking beacons, or exploit FFI boundaries.
+`diam-audio-core` is engineered for hostile network and endpoint environments where passive network observers, privileged OS audio daemons, co-located applications, or corrupted FFI/network inputs attempt to extract plaintext speech, infer voice activity, fingerprint hardware, or trigger memory corruption.
 
-## Threat Model
+## Threat Model & Defenses
 
-| Threat Vector | Attack Surface | Mitigation Layer |
+| Threat Vector | Attack Surface | Implemented Mitigation |
 | --- | --- | --- |
-| Traffic analysis over encrypted transport | Variable-length QUIC/SRTP packet sizes leaking voice activity, syllable cadence, or silence | RFC 6716 constant-size CBR packet padding (`ConstantSizePadder`) |
-| Endpoint memory inspection | Swap files, core dumps, heap reuse, or unzeroed PCM/packet buffers after frame processing | `ArenaPool` page-locking (`mlock`/`VirtualLock`) + immediate `zeroize` / `write_volatile` scrubbing |
-| Cross-device ultrasonic tracking | Inaudible `> 20 kHz` audio beacons embedded in captured or played-back streams | 8th-order Elliptic (Cauer) ultrasonic brickwall LPF (`> 65 dB` attenuation at `>= 21.5 kHz`) |
-| ADC hardware fingerprinting | Analog noise-floor signatures unique to physical microphone/ADC silicon | Sub-20 Hz HPF + `-126.0 dBFS` `Xoshiro256**` TPDF micro-dither |
-| Network/model exfiltration | Telemetry sockets, remote model fetches, or external runtime dependencies | 100% offline execution + compile-time statically embedded INT8 weights |
-| FFI boundary Undefined Behavior | Null, misaligned, or aliasing pointers; Rust panics unwinding across `extern "C"` into JVM/C callers | `catch_unwind` on all exports, strict pointer/overlap validation, and `#![deny(unsafe_code)]` isolation |
+| Traffic analysis over encrypted transport | Variable-length QUIC/SRTP packet sizes leaking VAD, phonemes, or speech cadence | RFC 6716 constant-size CBR packet padding (`ConstantSizePadder`, `DTX = false`, `stddev(packet_len) == 0.0`) |
+| Co-located app / audio daemon snooping | Stale microphone PCM lingering in OS DMA/mmap/AAudio shared buffers | Immediate `core::ptr::write_volatile` scrubbing of raw OS capture slices before `ReleaseBuffer` / `pw_stream_queue_buffer` / `snd_pcm_mmap_commit` / callback return |
+| OS software mixer eavesdropping | System-wide audio mixing/APO taps on shared audio streams | Optional `exclusive_mode` (`AUDCLNT_SHAREMODE_EXCLUSIVE` in WASAPI, `AAUDIO_SHARING_MODE_EXCLUSIVE` in AAudio, `"node.exclusive"` in PipeWire) |
+| Endpoint RAM dumps & swap capture | Plaintext voice PCM or Opus packets in swap files, arenas, or jitter slots | `ArenaPool` `256 KiB` `mlock`/`VirtualLock` page locking + volatile `0x00` scrubbing on `ScratchSlot`, `SpscRingBuffer` pop, `JitterBuffer` pop/eviction, caller `near_end_pcm`/`in_packet`, and `Drop` |
+| Ultrasonic cross-device beacons | Inaudible `>= 20 kHz` tracking tones in capture/playback | Linear-phase 127-tap symmetric Kaiser ultrasonic brickwall FIR (`> 65.0 dB` attenuation at `>= 21.5 kHz`, `< 0.05 dB` passband ripple `<= 19.5 kHz`, constant group delay) |
+| Hardware ADC / clock-skew fingerprinting | Analog noise-floor signatures and sub-audible DC/rumble patterns | `20 Hz` + `80 Hz` high-pass filters and per-session `Xoshiro256**` `-126.0 dBFS` TPDF micro-dither |
+| Network / model exfiltration | Runtime network calls, external model downloads, or hidden C/C++ deps | 100% offline execution, statically baked `29,972`-byte INT8 GRU weights, zero C/C++ deps, `diamaudio.dll` statically CRT-linked (`+crt-static`) with OS-only DLL imports |
+| FFI UB, UAF & bitstream exploits | Null/unaligned/overlapping pointers, integer overflows, double-free races, mutated Opus packets | `catch_unwind` on all `extern "C"` / JNI exports, pairwise overlap & bounds validation, `LIVE_PIPELINE_HANDLES` double-destroy guard, `[-1.0, 1.0]` clamped decoder output |
 
-## Implemented Security & Privacy Controls
+## Security Controls in Detail
 
-### 1. Constant-Size RFC 6716 Wire Packets
+### 1. Constant-Size RFC 6716 Wire Framing & Side-Channel Prevention
 
-When `PipelineConfig::privacy_strict` is `true`:
+* When `privacy_strict = true`, `OpusConfig::dtx` is hard-disabled (`false`) and CBR padding (`ConstantSizePadder`) produces identical packet sizes across digital silence, whispered speech, plosive bursts, and white noise (`stddev == 0.0`).
+* Hot-path methods execute with zero heap allocations, zero locks, and zero syscalls so memory allocator and OS scheduling side-channels cannot leak speech activity.
 
-- Discontinuous Transmission (`OpusConfig::dtx`) is hard-disabled (`false`) and Variable Bitrate (VBR) is disabled (`CBR` mode only).
-- `ConstantSizePadder` (`crates/diam-audio-codec/src/framing.rs`) pads every encoded Opus frame per RFC 6716 Section 3.2.1 (`c = 3`, `p = 1`) to the exact configured `fixed_packet_bytes` (`80` bytes for `10 ms`, `120` bytes for `20 ms`).
-- Every output packet has identical wire length across active speech and digital silence (`stddev(packet_len) == 0.0`).
+### 2. Immediate Hardware DMA & Arena Scrubbing
 
-### 2. Memory Protection & Volatile Scrubbing
+* **OS Capture Callbacks (`crates/diam-audio-io/src/`):** Both `wasapi.rs`, `aaudio.rs`, and `pipewire.rs` (PipeWire SPA buffers and ALSA mmap areas, including unaligned and partial trailing-byte fallback paths) overwrite every captured byte via `Zeroize` / `core::ptr::write_volatile` before releasing buffers back to the OS audio engine.
+* **`ArenaPool` & `JitterBuffer`:** All `262,144` bytes of `ArenaPool` are aligned to 64-byte cache lines, locked into RAM (`mlock`/`VirtualLock`), and volatile-scrubbed word-by-word with a `SeqCst` compiler fence on teardown (`DiamPipeline` places `arena` last so all handles drop cleanly first). Consumed `JitterBuffer` packet slots are volatile-zeroized immediately in `pop_frame_with`.
 
-- **Page Locking (`ArenaPool`):** `crates/diam-audio-core/src/arena.rs` allocates a single contiguous `262,144`-byte (`256 KiB`), `64`-byte-aligned block (`ARENA_BYTES`, sized below default Linux/Android `RLIMIT_MEMLOCK` quotas) and locks it into physical RAM via `libc::mlock` (Unix/Android) or `VirtualLock` (Windows). If the OS/container denies page locking, `mlock_degraded` is recorded and surfaced via `STATUS_MLOCK_DEGRADED` / `DIAM_FLAG_MLOCK_DEGRADED` without aborting initialization.
-- **Scratchpad & Ring Scrubbing:** `ScratchSlot<'a>` calls `zeroize::Zeroize::zeroize` on drop. `ring_read_f32` and `ring_read_slice` immediately overwrite consumed `SpscRingBuffer` slots via `core::ptr::write_volatile(..., 0.0_f32)`.
-- **Caller Buffer Scrubbing:** `DiamPipeline::process_encode` calls `near_end_pcm.zeroize()` in-place whenever `privacy_strict == true` (including on `InvalidArg` and `BufferTooSmall` error paths) and scrubs internal planar/work buffers (`scrub_work_buffers`). `DiamPipeline::process_decode` calls `pkt.zeroize()` on `in_packet` when `scrub_input_packet == true` (including on `BufferTooSmall`) and scrubs internal work buffers.
-- **Teardown Scrubbing:** `ArenaPool::drop()` executes `volatile_zeroize_all()` using `core::ptr::write_volatile` across every word of the `256 KiB` arena followed by `compiler_fence(Ordering::SeqCst)` before calling `munlock`/`VirtualUnlock` and `dealloc`.
-- **OS Capture Callback Scrubbing:** Backends in `crates/diam-audio-io/src/` (`aaudio.rs`, `wasapi.rs`, `pipewire.rs`) volatile-zeroize hardware capture buffers immediately after transferring samples into `SpscRingBuffer`.
+### 3. FFI & JNI Abuse Resistance
 
-### 3. Signal Anti-Fingerprinting
+* `crates/diam-audio-ffi/src/lib.rs` enforces `#![deny(unsafe_code)]` at crate root and wraps every `extern "C"` and `extern "system"` function in `std::panic::catch_unwind(AssertUnwindSafe(...))`.
+* Every pointer parameter (including optional output pointers `out_bytes_written`, `out_samples_written`, `out_accepted`, `out_outcome`, `out_meta`, `out_capture_device_id`, `out_render_device_id`) is checked for nullability, type alignment (`is_aligned_for`), integer bounds (`isize::MAX`), and pairwise non-overlap (`ranges_overlap`) **before** any memory write occurs.
+* `LIVE_PIPELINE_HANDLES` (`Mutex<BTreeSet<usize>>`) validates `diam_pipeline_destroy` exclusively on lifecycle teardown, preventing double-free and concurrent multi-threaded destroy races without touching hot-path audio calls.
 
-- **Ultrasonic & Sub-Audible Filtering:** In `privacy_strict = true` mode, `ChannelDsp::new` selects `AntiFingerprintFilterChain::new_brickwall_elliptic()` (`crates/diam-audio-core/src/dsp/biquad.rs`), combining a 2nd-order `20.0 Hz` Butterworth HPF (`Q = 1 / sqrt(2)`) with an 8th-order Elliptic (Cauer) ultrasonic LPF (`< 0.05 dB` passband ripple up to `19.5 kHz`, `> 65 dB` stopband attenuation at `>= 21.5 kHz`).
-- **TPDF Micro-Dither:** `TpdfDither` (`crates/diam-audio-core/src/dsp/dither.rs`) adds Triangular PDF dither at `-126.0 dBFS` (`TPDF_DITHER_SCALE = 5.011_87e-7_f32`) using `Xoshiro256**` (whose state is `zeroize`d on drop) when `privacy_strict == true` to mask ADC analog noise-floor signatures.
+### 4. Adversarial Security Verification (`security_pentest`)
 
-### 4. Offline Core Execution & Statically Baked INT8 Weights
-
-- `diam-audio-core`, `diam-audio-codec`, `diam-audio-ffi`, and `diam-audio-io` contain zero network sockets, zero DNS lookups, and zero telemetry endpoints. Network transport in the repository exists only in the explicit developer CLI diagnostic command `diam-audio live --udp-peer` (`crates/diam-audio-cli`).
-- Stage 3 neural noise-suppression weights (`weights/diam_ns_gru_int8.bin`, `29,972` bytes) are statically embedded at compile time via `include_bytes!("../../../../weights/diam_ns_gru_int8.bin")` in `crates/diam-audio-core/src/dsp/ns.rs`.
-
-### 5. FFI Safety & `unsafe` Isolation
-
-- **Panic Isolation:** All 8 `extern "C"` symbols exported by `crates/diam-audio-ffi/src/lib.rs` (`diam_abi_version`, `diam_pipeline_create`, `diam_pipeline_diag_flags`, `diam_pipeline_process_encode`, `diam_pipeline_process_decode`, `diam_pipeline_report_buffer_fill`, `diam_pipeline_reset`, `diam_pipeline_destroy`) and all `android-jni` `extern "system"` JNI exports (`Java_com_diamtek_audio_DiamAudio_*`) are wrapped in `std::panic::catch_unwind(AssertUnwindSafe(...))` (`[profile.release] panic = "unwind"`), returning `DiamStatus::DIAM_ERR_INTERNAL_PANIC` (`-99`) rather than unwinding across C, Java 21+ Project Panama FFM, or Android ART JNI boundaries.
-- **Pointer & ABI Validation:** `diam-audio-ffi` verifies `abi_version == DIAM_AUDIO_ABI_VERSION` (`0x0001_0000`), validates non-null pointers and type alignment (`is_aligned_for`), rejects overlapping input/output buffers (`ranges_overlap`), and enforces `isize::MAX` slice bounds before constructing Rust slices.
-- **`unsafe` Inventory:** `#![deny(unsafe_code)]` is enforced at crate roots. `unsafe` blocks are confined strictly to:
-  - `crates/diam-audio-core/src/simd/` (`mod.rs`, `avx2.rs`, `neon.rs`)
-  - `crates/diam-audio-core/src/arena.rs`
-  - `crates/diam-audio-ffi/src/lib.rs`
-  - `crates/diam-audio-io/src/` (`aaudio.rs`, `wasapi.rs`, `pipewire.rs`)
-
-## Automated Security & Privacy Verification
+Run the full adversarial security and side-channel test suite:
 
 ```bash
-# Zero-allocation (100k frames), PCM/packet volatile zeroization, stddev(packet_len) == 0.0, >65 dB @ 21.5 kHz
+cargo test --workspace --test security_pentest --release
+cargo test -p diam-audio-ffi --features android-jni --test security_pentest --release
 cargo test -p diam-audio-core --release --test zero_alloc_and_privacy_invariants
-
-# Verify captured .dopus stream packet constancy and ultrasonic suppression (< -65 dB above 20.5 kHz)
-cargo run --release -p diam-audio-cli -- verify-privacy --input stream.dopus --expected-packet-bytes 80
-
-# Exhaustive SPSC ring-buffer concurrency & memory ordering verification
 RUSTFLAGS="--cfg loom" cargo test -p diam-audio-core --release loom_spsc_concurrency
-
-# RFC 6716 framing/codec conformance & 10,000-packet malformed input torture test
-cargo test -p diam-audio-codec --test rfc6716_conformance --release --locked
-
-# Verify libFuzzer decode target compiles cleanly (runs continuously under cargo-fuzz)
 cargo check --manifest-path fuzz/Cargo.toml --all-targets
 ```
 
-## Supported Versions
+`crates/diam-audio-ffi/tests/security_pentest.rs` validates:
+1. OS DMA capture scrubbing and exclusive-mode/device-ID configuration invariants.
+2. Simultaneous `> 65 dB` ultrasonic (`21.5 / 22.8 kHz`), `> 12 dB` sub-audible (`15 / 30 Hz`), and `-126 dBFS` TPDF session decorrelation.
+3. `5,000`-frame strict CBR (`stddev == 0.0`) with `CountingAlloc` asserting `0` real-time heap allocations across encode, decode, jitter push, and jitter pop.
+4. Full FFI & JNI pointer/alignment/overlap/`usize::MAX`/`i32::MIN`/double-destroy/8-thread destroy race abuse.
+5. `50,000`-packet mutated/truncated Opus decoder & `JitterBuffer` wraparound/replay torture (`< 2.0 ms` max latency, `|sample| <= 1.0`, zero NaN/Inf).
+6. Forensic RAM zeroization check proving `0` residual non-zero bytes in caller slices, consumed jitter slots, and all `262,144` bytes of `ArenaPool` on drop.
 
-| Version | Supported |
-| --- | --- |
-| `0.1.x` | Yes |
+## Supported Versions & Responsible Disclosure
 
-## Vulnerability Disclosure
-
-Report suspected security vulnerabilities or privacy invariant bypasses privately rather than opening a public issue:
-
-- **GitHub Security Advisories:** `https://github.com/DiamTek/diam-audio-core/security/advisories`
-- **Maintainer Contact:** `salexey09@gmail.com`
-
-Include affected crate/version, reproduction steps (or `.dopus`/input parameters), target architecture/OS, and observed vs. expected behavior.
+* Supported release line: `0.1.x` (`LGPL-3.0`).
+* Report vulnerabilities privately via GitHub Security Advisories (`https://github.com/DiamTek/diam-audio-core/security/advisories`) or contact `salexey09@gmail.com`.

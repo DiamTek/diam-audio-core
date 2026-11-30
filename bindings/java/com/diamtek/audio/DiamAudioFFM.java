@@ -25,6 +25,11 @@ public final class DiamAudioFFM implements AutoCloseable {
     public static final int DIAM_FLAG_SIMD_NEON = 1 << 3;
     public static final int DIAM_FLAG_PRIVACY_STRICT = 1 << 4;
 
+    public static final int DIAM_JITTER_BUFFERING = 0;
+    public static final int DIAM_JITTER_DECODED = 1;
+    public static final int DIAM_JITTER_FEC = 2;
+    public static final int DIAM_JITTER_PLC = 3;
+
     public static final class DiamAudioException extends RuntimeException {
         private final int statusCode;
 
@@ -46,6 +51,10 @@ public final class DiamAudioFFM implements AutoCloseable {
     private final MethodHandle fnProcessEncode;
     private final MethodHandle fnProcessDecode;
     private final MethodHandle fnReportBufferFill;
+    private final MethodHandle fnPushJitterPacket;
+    private final MethodHandle fnPopJitterFrame;
+    private final MethodHandle fnSetAudioRouteDeviceIds;
+    private final MethodHandle fnGetAudioRouteDeviceIds;
     private final MethodHandle fnReset;
     private final MethodHandle fnDestroy;
 
@@ -53,7 +62,12 @@ public final class DiamAudioFFM implements AutoCloseable {
     private final MemorySegment pipelinePtr;
     private final MemorySegment outBytesWrittenSeg;
     private final MemorySegment outSamplesWrittenSeg;
+    private final MemorySegment outAcceptedSeg;
+    private final MemorySegment outOutcomeSeg;
+    private final MemorySegment outCaptureIdSeg;
+    private final MemorySegment outRenderIdSeg;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private int lastJitterOutcome = DIAM_JITTER_BUFFERING;
 
     public DiamAudioFFM(Path libraryPath, int sampleRate, int channels, int frameMs,
                         int bitrateBps, int fixedPacketBytes, boolean privacyStrict) throws Throwable {
@@ -88,6 +102,24 @@ public final class DiamAudioFFM implements AutoCloseable {
                 lookup.find("diam_pipeline_report_buffer_fill").orElseThrow(),
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, JAVA_LONG)
             );
+            this.fnPushJitterPacket = LINKER.downcallHandle(
+                lookup.find("diam_pipeline_push_jitter_packet").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS),
+                Linker.Option.critical(true)
+            );
+            this.fnPopJitterFrame = LINKER.downcallHandle(
+                lookup.find("diam_pipeline_pop_jitter_frame").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS),
+                Linker.Option.critical(true)
+            );
+            this.fnSetAudioRouteDeviceIds = LINKER.downcallHandle(
+                lookup.find("diam_pipeline_set_audio_route_device_ids").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT)
+            );
+            this.fnGetAudioRouteDeviceIds = LINKER.downcallHandle(
+                lookup.find("diam_pipeline_get_audio_route_device_ids").orElseThrow(),
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS)
+            );
             this.fnReset = LINKER.downcallHandle(
                 lookup.find("diam_pipeline_reset").orElseThrow(),
                 FunctionDescriptor.of(JAVA_INT, ADDRESS)
@@ -108,6 +140,10 @@ public final class DiamAudioFFM implements AutoCloseable {
             MemorySegment outPtrHolder = sessionArena.allocate(ADDRESS);
             this.outBytesWrittenSeg = sessionArena.allocate(JAVA_LONG);
             this.outSamplesWrittenSeg = sessionArena.allocate(JAVA_LONG);
+            this.outAcceptedSeg = sessionArena.allocate(JAVA_BYTE);
+            this.outOutcomeSeg = sessionArena.allocate(JAVA_INT);
+            this.outCaptureIdSeg = sessionArena.allocate(JAVA_INT);
+            this.outRenderIdSeg = sessionArena.allocate(JAVA_INT);
 
             int status = (int) fnCreate.invokeExact(
                 ABI_VERSION, sampleRate, channels, frameMs, bitrateBps,
@@ -206,6 +242,66 @@ public final class DiamAudioFFM implements AutoCloseable {
         if (status != DIAM_OK) {
             throw new DiamAudioException("diam_pipeline_report_buffer_fill failed", status);
         }
+    }
+
+    public boolean pushJitterPacket(int seq, int timestamp48k, long arrivalUs,
+                                    MemorySegment inPacket, long inPacketLen) throws Throwable {
+        ensureOpen();
+        Objects.requireNonNull(inPacket, "inPacket");
+        if (inPacketLen <= 0 || inPacketLen > inPacket.byteSize()) {
+            throw new IllegalArgumentException("inPacketLen out of segment bounds");
+        }
+        int status = (int) fnPushJitterPacket.invokeExact(
+            pipelinePtr, seq, timestamp48k, arrivalUs, inPacket, inPacketLen, outAcceptedSeg
+        );
+        if (status != DIAM_OK) {
+            throw new DiamAudioException("diam_pipeline_push_jitter_packet failed", status);
+        }
+        return outAcceptedSeg.get(JAVA_BYTE, 0) != 0;
+    }
+
+    public long popJitterFrame(MemorySegment outPcm) throws Throwable {
+        ensureOpen();
+        Objects.requireNonNull(outPcm, "outPcm");
+        long outCapSamples = outPcm.byteSize() / JAVA_FLOAT.byteSize();
+        int status = (int) fnPopJitterFrame.invokeExact(
+            pipelinePtr, outPcm, outCapSamples, outSamplesWrittenSeg, outOutcomeSeg
+        );
+        if (status != DIAM_OK) {
+            throw new DiamAudioException("diam_pipeline_pop_jitter_frame failed", status);
+        }
+        this.lastJitterOutcome = outOutcomeSeg.get(JAVA_INT, 0);
+        return outSamplesWrittenSeg.get(JAVA_LONG, 0);
+    }
+
+    public int lastJitterOutcome() {
+        return lastJitterOutcome;
+    }
+
+    public void setAudioRouteDeviceIds(int captureDeviceId, int renderDeviceId) throws Throwable {
+        ensureOpen();
+        int status = (int) fnSetAudioRouteDeviceIds.invokeExact(pipelinePtr, captureDeviceId, renderDeviceId);
+        if (status != DIAM_OK) {
+            throw new DiamAudioException("diam_pipeline_set_audio_route_device_ids failed", status);
+        }
+    }
+
+    public int captureRouteDeviceId() throws Throwable {
+        ensureOpen();
+        int status = (int) fnGetAudioRouteDeviceIds.invokeExact(pipelinePtr, outCaptureIdSeg, MemorySegment.NULL);
+        if (status != DIAM_OK) {
+            throw new DiamAudioException("diam_pipeline_get_audio_route_device_ids failed", status);
+        }
+        return outCaptureIdSeg.get(JAVA_INT, 0);
+    }
+
+    public int renderRouteDeviceId() throws Throwable {
+        ensureOpen();
+        int status = (int) fnGetAudioRouteDeviceIds.invokeExact(pipelinePtr, MemorySegment.NULL, outRenderIdSeg);
+        if (status != DIAM_OK) {
+            throw new DiamAudioException("diam_pipeline_get_audio_route_device_ids failed", status);
+        }
+        return outRenderIdSeg.get(JAVA_INT, 0);
     }
 
     public void reset() throws Throwable {

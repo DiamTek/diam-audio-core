@@ -5,10 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+description.workspace = true
+readme = "README.md"
+keywords = ["audio", "dsp", "voice", "privacy", "real-time"]
+categories = ["multimedia::audio", "no-std", "embedded", "cryptography", "concurrency"]
+include = ["src/**", "tests/**", "benches/**", "weights/diam_ns_gru_int8.bin", "README.md", "LICENSE", "Cargo.toml"]
 
 [dependencies]
-diam-audio-codec = { path = "../diam-audio-codec" }
+diam-audio-codec = { path = "../diam-audio-codec", version = "0.1.0" }
 zeroize.workspace = true
 libm.workspace = true
 rustfft.workspace = true
@@ -30,7 +36,7 @@ criterion.workspace = true
 
 [[bench]]
 name = "rt_jitter_bench"
-path = "../../benches/rt_jitter_bench.rs"
+path = "benches/rt_jitter_bench.rs"
 harness = false
 
 [lints.rust]

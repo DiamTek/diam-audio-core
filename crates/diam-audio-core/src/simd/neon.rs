@@ -279,6 +279,66 @@ pub unsafe fn mul_add(dst: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+/// Subtracts `b` from `a` into `dst`: `dst[i] = a[i] - b[i]` using ARM NEON.
+///
+/// # Safety
+/// Caller must ensure ARM NEON is supported (baseline on `aarch64`).
+#[target_feature(enable = "neon")]
+pub unsafe fn sub_slices(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    let pd = dst.as_mut_ptr();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0_usize;
+
+    unsafe {
+        // SAFETY: Loop bounds guarantee `i + 4 <= n` across all three slices.
+        while i + 4 <= n {
+            let va = vld1q_f32(pa.add(i));
+            let vb = vld1q_f32(pb.add(i));
+            vst1q_f32(pd.add(i), vsubq_f32(va, vb));
+            i += 4;
+        }
+
+        while i < n {
+            *pd.add(i) = *pa.add(i) - *pb.add(i);
+            i += 1;
+        }
+    }
+}
+
+/// Accumulates complex magnitude squared: `dst[i] += re[i]^2 + im[i]^2` using ARM NEON.
+///
+/// # Safety
+/// Caller must ensure ARM NEON is supported (baseline on `aarch64`).
+#[target_feature(enable = "neon")]
+pub unsafe fn complex_mag_sq_acc(dst: &mut [f32], re: &[f32], im: &[f32]) {
+    let n = dst.len().min(re.len()).min(im.len());
+    let pd = dst.as_mut_ptr();
+    let pr = re.as_ptr();
+    let pm = im.as_ptr();
+    let mut i = 0_usize;
+
+    unsafe {
+        // SAFETY: Loop bounds guarantee `i + 4 <= n` across all three slices.
+        while i + 4 <= n {
+            let vd = vld1q_f32(pd.add(i));
+            let vr = vld1q_f32(pr.add(i));
+            let vm = vld1q_f32(pm.add(i));
+            let tmp = vfmaq_f32(vd, vr, vr);
+            vst1q_f32(pd.add(i), vfmaq_f32(tmp, vm, vm));
+            i += 4;
+        }
+
+        while i < n {
+            let r = *pr.add(i);
+            let m = *pm.add(i);
+            *pd.add(i) += r * r + m * m;
+            i += 1;
+        }
+    }
+}
+
 /// Complex multiply-accumulate: `acc += a * b` using ARM NEON.
 ///
 /// # Safety

@@ -1,5 +1,10 @@
+use alloc::boxed::Box;
 use core::f64::consts::PI;
 use zeroize::Zeroize;
+
+use crate::Error;
+use crate::arena::{ArenaF32Slice, ArenaPool};
+use crate::dsp::ftz::{ANTI_DENORMAL_OFFSET, FtzGuard};
 
 /// Sub-audible Butterworth HPF cutoff frequency (Hz) from `docs/ARCHITECTURE.md` Section 5.1.1.
 pub const HPF_CUTOFF_HZ: f64 = 20.0;
@@ -11,18 +16,147 @@ pub const LPF_CUTOFF_HZ: f64 = 20_000.0;
 pub const NATIVE_SAMPLE_RATE_HZ: f64 = 48_000.0;
 
 /// Exact 8th-order Butterworth pole Q factors for `k = 0, 1, 2, 3` (`docs/ARCHITECTURE.md` Section 5.1.2).
-pub const BUTTERWORTH_8TH_Q: [f64; 4] = [
-    0.509_795_58,
-    0.601_344_89,
-    0.899_976_22,
-    2.562_915_45,
-];
+pub const BUTTERWORTH_8TH_Q: [f64; 4] = [0.509_795_58, 0.601_344_89, 0.899_976_22, 2.562_915_45];
+
+/// Active symmetric tap count of the linear-phase ultrasonic brickwall FIR filter.
+pub const BRICKWALL_FIR_TAPS: usize = 127;
+
+/// Padded tap count (`2 * 64`) executed via two `crate::simd::fir_convolve_64` calls.
+pub const BRICKWALL_FIR_PADDED_TAPS: usize = 128;
+
+/// Double-buffered circular history ring length (`2 * 128`) for branchless contiguous windows.
+pub const BRICKWALL_FIR_RING_LEN: usize = BRICKWALL_FIR_PADDED_TAPS * 2;
+
+/// Kaiser shape parameter for the 127-tap ultrasonic brickwall FIR (`> 76 dB` stopband @ `>= 21.5 kHz`).
+const BRICKWALL_FIR_BETA: f64 = 7.2;
+
+/// Cutoff frequency (Hz) for the 127-tap ultrasonic brickwall FIR at `48 kHz`.
+const BRICKWALL_FIR_CUTOFF_HZ: f64 = 20_500.0;
+
+#[inline]
+const fn const_abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+#[inline]
+const fn const_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = if x > 1.0 { x * 0.5 } else { 1.0 };
+    let mut i = 0;
+    while i < 24 {
+        g = 0.5 * (g + x / g);
+        i += 1;
+    }
+    g
+}
+
+#[inline]
+const fn const_sin(x: f64) -> f64 {
+    const TWO_PI: f64 = 2.0 * PI;
+    let k = (x / TWO_PI) as i64;
+    let mut r = x - (k as f64) * TWO_PI;
+    if r > PI {
+        r -= TWO_PI;
+    } else if r < -PI {
+        r += TWO_PI;
+    }
+    if r > PI * 0.5 {
+        r = PI - r;
+    } else if r < -PI * 0.5 {
+        r = -PI - r;
+    }
+
+    let r2 = r * r;
+    let mut term = r;
+    let mut sum = r;
+    let mut n = 1;
+    while n <= 11 {
+        let denom = ((2 * n) * (2 * n + 1)) as f64;
+        term = -term * r2 / denom;
+        sum += term;
+        n += 1;
+    }
+    sum
+}
+
+#[inline]
+const fn const_bessel_i0(x: f64) -> f64 {
+    let half_x_sq = 0.25 * x * x;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut k = 1;
+    while k <= 28 {
+        let kf = k as f64;
+        term *= half_x_sq / (kf * kf);
+        sum += term;
+        k += 1;
+    }
+    sum
+}
+
+const fn generate_brickwall_fir_halves() -> ([f32; 64], [f32; 64]) {
+    let mut raw = [0.0_f64; BRICKWALL_FIR_TAPS];
+    let mid = ((BRICKWALL_FIR_TAPS - 1) / 2) as f64; // 63.0
+    let inv_i0_beta = 1.0 / const_bessel_i0(BRICKWALL_FIR_BETA);
+    let fc_norm = BRICKWALL_FIR_CUTOFF_HZ / NATIVE_SAMPLE_RATE_HZ;
+    let two_fc = 2.0 * fc_norm;
+
+    let mut sum = 0.0_f64;
+    let mut n = 0;
+    while n < BRICKWALL_FIR_TAPS {
+        let d = (n as f64) - mid;
+        let ratio = d / mid;
+        let rad_sq = 1.0 - ratio * ratio;
+        let win = if rad_sq > 0.0 {
+            const_bessel_i0(BRICKWALL_FIR_BETA * const_sqrt(rad_sq)) * inv_i0_beta
+        } else {
+            inv_i0_beta
+        };
+        let sinc = if const_abs(d) < 1.0e-12 {
+            two_fc
+        } else {
+            const_sin(PI * two_fc * d) / (PI * d)
+        };
+        let coeff = sinc * win;
+        raw[n] = coeff;
+        sum += coeff;
+        n += 1;
+    }
+
+    let inv_sum = 1.0 / sum;
+    let mut lo = [0.0_f32; 64];
+    let mut hi = [0.0_f32; 64];
+
+    // Index 0 of `lo` is zero-padded so active symmetric taps `0..127` align with
+    // `[x[n - 126], ..., x[n]]` for an exact 63-sample linear-phase group delay.
+    let mut i = 0;
+    while i < 63 {
+        lo[i + 1] = (raw[i] * inv_sum) as f32;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 64 {
+        hi[j] = (raw[63 + j] * inv_sum) as f32;
+        j += 1;
+    }
+    (lo, hi)
+}
+
+const BRICKWALL_FIR_COEFFS: ([f32; 64], [f32; 64]) = generate_brickwall_fir_halves();
+
+/// First 64 coefficients (`[0.0, h[0..63]]`) of the symmetric 127-tap ultrasonic brickwall FIR.
+pub static BRICKWALL_FIR_COEFFS_LO: [f32; 64] = BRICKWALL_FIR_COEFFS.0;
+
+/// Second 64 coefficients (`h[63..127]`) of the symmetric 127-tap ultrasonic brickwall FIR.
+pub static BRICKWALL_FIR_COEFFS_HI: [f32; 64] = BRICKWALL_FIR_COEFFS.1;
 
 /// Direct Form II Transposed (DF2T) biquad IIR filter section.
 ///
-/// Internal coefficients and delay states use `f64` so the 20 Hz / 48 kHz
-/// sub-audible high-pass filter avoids pole-zero coefficient quantization error
-/// while processing `f32` audio buffers with zero heap allocations.
+/// Internal coefficients and delay states use `f64` so low-frequency poles
+/// avoid coefficient quantization error while processing `f32` audio buffers
+/// with zero heap allocations.
 #[derive(Debug, Clone)]
 pub struct BiquadSection {
     pub b0: f64,
@@ -85,28 +219,77 @@ impl BiquadSection {
         Self::from_coeffs(b0, b1, b2, a1, a2)
     }
 
-    /// Designs a digital biquad from an analog second-order section
-    /// `H(s) = gain * (s^2 + wz^2) / (s^2 + c1*s + c0)` pre-warped by `omega_p`
-    /// via bilinear substitution `s_analog = (1 / omega_p) * (1 - z^-1) / (1 + z^-1)`.
-    fn from_analog_sos(omega_p: f64, wz_sq: f64, c1: f64, c0: f64, dc_gain: f64) -> Self {
-        // With s = (1 / omega_p) * (1 - z^-1) / (1 + z^-1), equivalently scale poles/zeros by omega_p:
-        // H(z) = dc_gain * (c0 / wz_sq) * (s_hat^2 + wp_z_sq) / (s_hat^2 + c1_p*s_hat + c0_p)
-        // where s_hat = (1 - z^-1) / (1 + z^-1).
-        let wp_z_sq = wz_sq * omega_p * omega_p;
-        let c1_p = c1 * omega_p;
-        let c0_p = c0 * omega_p * omega_p;
+    /// Designs an Audio EQ Cookbook peaking EQ biquad (`gain_db` at `fc_hz`, bandwidth `q`).
+    pub fn peaking_eq(fc_hz: f64, fs_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = libm::pow(10.0, gain_db / 40.0);
+        let w0 = 2.0 * PI * fc_hz / fs_hz;
+        let cos_w0 = libm::cos(w0);
+        let sin_w0 = libm::sin(w0);
+        let alpha = sin_w0 / (2.0 * q);
 
-        let num_scale = dc_gain * (c0_p / wp_z_sq);
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
 
-        let nb0 = num_scale * (1.0 + wp_z_sq);
-        let nb1 = num_scale * (2.0 * (wp_z_sq - 1.0));
-        let nb2 = nb0;
+        Self::from_coeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    }
 
-        let a0 = 1.0 + c1_p + c0_p;
-        let a1 = (2.0 * (c0_p - 1.0)) / a0;
-        let a2 = (1.0 - c1_p + c0_p) / a0;
+    /// Designs an Audio EQ Cookbook low-shelf biquad (`gain_db` below `fc_hz`, quality `q`).
+    pub fn low_shelf(fc_hz: f64, fs_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = libm::pow(10.0, gain_db / 40.0);
+        let w0 = 2.0 * PI * fc_hz / fs_hz;
+        let cos_w0 = libm::cos(w0);
+        let sin_w0 = libm::sin(w0);
+        let alpha = sin_w0 / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * libm::sqrt(a) * alpha;
 
-        Self::from_coeffs(nb0 / a0, nb1 / a0, nb2 / a0, a1, a2)
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        Self::from_coeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    }
+
+    /// Designs an Audio EQ Cookbook high-shelf biquad (`gain_db` above `fc_hz`, quality `q`).
+    pub fn high_shelf(fc_hz: f64, fs_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = libm::pow(10.0, gain_db / 40.0);
+        let w0 = 2.0 * PI * fc_hz / fs_hz;
+        let cos_w0 = libm::cos(w0);
+        let sin_w0 = libm::sin(w0);
+        let alpha = sin_w0 / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * libm::sqrt(a) * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        Self::from_coeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    }
+
+    /// Designs an Audio EQ Cookbook constant `0 dB` peak-gain bandpass biquad.
+    pub fn bandpass(fc_hz: f64, fs_hz: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * fc_hz / fs_hz;
+        let cos_w0 = libm::cos(w0);
+        let sin_w0 = libm::sin(w0);
+        let alpha = sin_w0 / (2.0 * q);
+        let a0 = 1.0 + alpha;
+
+        let b0 = alpha / a0;
+        let b1 = 0.0;
+        let b2 = -alpha / a0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+
+        Self::from_coeffs(b0, b1, b2, a1, a2)
     }
 
     /// Processes a single sample through Direct Form II Transposed equations.
@@ -150,204 +333,132 @@ impl Drop for BiquadSection {
     }
 }
 
-/// Complex number helper (`no_std`, zero dependencies) for elliptic filter synthesis.
-#[derive(Clone, Copy)]
-struct C64 {
-    re: f64,
-    im: f64,
+/// Broadcast vocal conditioning 5-band parametric EQ chain (`48 kHz` native):
+/// 1. 80 Hz 2nd-order Butterworth HPF (`Q = 1/sqrt(2)`)
+/// 2. +2.5 dB low-shelf warmth at 140 Hz (`Q = 0.707`)
+/// 3. -3.5 dB mud cut at 320 Hz (`Q = 1.4`)
+/// 4. +3.0 dB presence peak at 4.5 kHz (`Q = 1.2`)
+/// 5. +2.0 dB air high-shelf at 10 kHz (`Q = 0.707`)
+#[derive(Debug, Clone)]
+pub struct VocalEqChain {
+    stages: [BiquadSection; 5],
 }
 
-impl C64 {
-    #[inline]
-    const fn new(re: f64, im: f64) -> Self {
-        Self { re, im }
+impl VocalEqChain {
+    /// Creates the 5-band broadcast vocal EQ chain at `48,000 Hz`.
+    pub fn new() -> Self {
+        Self::with_sample_rate(NATIVE_SAMPLE_RATE_HZ)
     }
 
-    #[inline]
-    fn add(self, o: Self) -> Self {
-        Self::new(self.re + o.re, self.im + o.im)
-    }
-
-    #[inline]
-    fn sub(self, o: Self) -> Self {
-        Self::new(self.re - o.re, self.im - o.im)
-    }
-
-    #[inline]
-    fn mul(self, o: Self) -> Self {
-        Self::new(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re)
-    }
-
-    #[inline]
-    fn div(self, o: Self) -> Self {
-        let d = o.re * o.re + o.im * o.im;
-        Self::new((self.re * o.re + self.im * o.im) / d, (self.im * o.re - self.re * o.im) / d)
-    }
-
-    #[inline]
-    fn scale(self, s: f64) -> Self {
-        Self::new(self.re * s, self.im * s)
-    }
-
-    #[inline]
-    fn norm_sq(self) -> f64 {
-        self.re * self.re + self.im * self.im
-    }
-
-    #[inline]
-    fn cos(self) -> Self {
-        Self::new(
-            libm::cos(self.re) * libm::cosh(self.im),
-            -libm::sin(self.re) * libm::sinh(self.im),
-        )
-    }
-
-    /// Principal complex square root.
-    fn sqrt(self) -> Self {
-        let r = libm::hypot(self.re, self.im);
-        if r == 0.0 {
-            return Self::new(0.0, 0.0);
-        }
-        if self.re >= 0.0 {
-            let re = libm::sqrt(0.5 * (r + self.re));
-            let im = self.im / (2.0 * re);
-            Self::new(re, im)
-        } else {
-            let im_abs = libm::sqrt(0.5 * (r - self.re));
-            let im = if self.im >= 0.0 { im_abs } else { -im_abs };
-            let re = self.im / (2.0 * im);
-            Self::new(re, im)
+    /// Creates the 5-band broadcast vocal EQ chain at an explicit sample rate.
+    pub fn with_sample_rate(fs_hz: f64) -> Self {
+        let q_butter = 1.0 / libm::sqrt(2.0);
+        Self {
+            stages: [
+                BiquadSection::butterworth_hpf(80.0, fs_hz, q_butter),
+                BiquadSection::low_shelf(140.0, fs_hz, 0.707, 2.5),
+                BiquadSection::peaking_eq(320.0, fs_hz, 1.4, -3.5),
+                BiquadSection::peaking_eq(4_500.0, fs_hz, 1.2, 3.0),
+                BiquadSection::high_shelf(10_000.0, fs_hz, 0.707, 2.0),
+            ],
         }
     }
 
-    /// Principal complex `acos(z)` used by Orfanidis' Landen elliptic inverse.
-    fn acos(self) -> Self {
-        // acos(z) = -i * ln(z + i * sqrt(1 - z^2))
-        let one = Self::new(1.0, 0.0);
-        let i = Self::new(0.0, 1.0);
-        let sq = one.sub(self.mul(self)).sqrt();
-        let arg = self.add(i.mul(sq));
-        let mag = libm::hypot(arg.re, arg.im);
-        let phase = libm::atan2(arg.im, arg.re);
-        // -i * (ln(mag) + i * phase) = phase - i * ln(mag)
-        Self::new(phase, -libm::log(mag))
-    }
-}
-
-/// Evaluates `cd(u * K(k), k)` and `sn(u * K(k), k)` via descending/ascending Landen
-/// recurrence (Orfanidis, *Lecture Notes on Elliptic Filter Design*).
-fn elliptic_cd_complex(u: C64, k: f64) -> C64 {
-    let mut ks = [0.0_f64; 16];
-    let mut len = 0usize;
-    let mut ki = k;
-    while len < 16 {
-        ks[len] = ki;
-        len += 1;
-        if ki < 1.0e-15 {
-            break;
+    /// Processes a single audio sample through all 5 vocal EQ stages.
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let mut y = x;
+        for sec in self.stages.iter_mut() {
+            y = sec.process_sample(y);
         }
-        let kp = libm::sqrt(1.0 - ki * ki);
-        ki = (1.0 - kp) / (1.0 + kp);
+        y
     }
 
-    // At the limit k -> 0, cd(u * pi/2, 0) = cos(u * pi/2)
-    let mut w = u.scale(PI * 0.5).cos();
-    let one = C64::new(1.0, 0.0);
-    for idx in (0..len.saturating_sub(1)).rev() {
-        let k_next = ks[idx + 1];
-        let num = w.scale(1.0 + k_next);
-        let den = one.add(w.mul(w).scale(k_next));
-        w = num.div(den);
-    }
-    w
-}
-
-/// Evaluates normalized inverse elliptic `u = (1/K) * asn(w, k)` via descending Landen recurrence.
-fn elliptic_asn_norm(w_in: C64, k: f64) -> C64 {
-    let mut ks = [0.0_f64; 16];
-    let mut len = 0usize;
-    let mut ki = k;
-    let mut w = w_in;
-    let one = C64::new(1.0, 0.0);
-
-    while len < 16 {
-        ks[len] = ki;
-        len += 1;
-        if ki < 1.0e-15 {
-            break;
+    /// Processes a frame in-place with zero heap allocations.
+    #[inline]
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        let _ftz = FtzGuard::enter();
+        for sec in self.stages.iter_mut() {
+            sec.process_in_place(samples);
         }
-        let kp = libm::sqrt(1.0 - ki * ki);
-        let k_next = (1.0 - kp) / (1.0 + kp);
-        let rad = one.sub(w.mul(w).scale(ki * ki)).sqrt();
-        w = w.scale(2.0).div(one.add(rad).scale(1.0 + k_next));
-        ki = k_next;
     }
-    // 1 - u = (2/pi) * acos(w) => u = 1 - (2/pi) * acos(w)
-    one.sub(w.acos().scale(2.0 / PI))
+
+    /// Resets and zeroizes all vocal EQ filter states.
+    #[inline]
+    pub fn reset(&mut self) {
+        for sec in self.stages.iter_mut() {
+            sec.reset();
+        }
+    }
 }
 
-/// Designs 4 cascaded biquads implementing an 8th-order Elliptic (Cauer) LPF
-/// with `< 0.02 dB` passband ripple up to `fp_hz` and `> 75 dB` stopband attenuation
-/// at `>= fs_edge_hz` for `sample_rate_hz = 48_000`.
-fn design_elliptic_8th_lpf(fp_hz: f64, fs_edge_hz: f64, sample_rate_hz: f64) -> [BiquadSection; 4] {
-    const N: usize = 8;
-    let gp = libm::pow(10.0, -0.01 / 20.0); // 0.01 dB passband ripple
-    let ep = libm::sqrt(1.0 / (gp * gp) - 1.0);
+impl Default for VocalEqChain {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    let wp = libm::tan(PI * fp_hz / sample_rate_hz);
-    let ws = libm::tan(PI * fs_edge_hz / sample_rate_hz);
-    let k = wp / ws;
+impl Zeroize for VocalEqChain {
+    #[inline]
+    fn zeroize(&mut self) {
+        for sec in self.stages.iter_mut() {
+            sec.zeroize();
+        }
+    }
+}
 
-    // Compute nome q(k) -> q1 = q^N -> stopband ripple k1
-    let kp = libm::sqrt(1.0 - k * k);
-    let l = 0.5 * (1.0 - libm::sqrt(kp)) / (1.0 + libm::sqrt(kp));
-    let l2 = l * l;
-    let l4 = l2 * l2;
-    let q = l + 2.0 * l4 * l + 15.0 * l4 * l4 * l;
-    let q1 = libm::pow(q, N as f64);
-    let k1 = 4.0 * libm::sqrt(q1)
-        * libm::pow((1.0 + q1 * q1) / (1.0 + 2.0 * q1), 2.0);
+#[derive(Debug)]
+enum FirHistory {
+    Arena(ArenaF32Slice),
+    Standalone(Box<[f32; BRICKWALL_FIR_RING_LEN]>),
+}
 
-    // Compute v0 = -j * asn(j / ep, k1) / N
-    let j_over_ep = C64::new(0.0, 1.0 / ep);
-    let asn = elliptic_asn_norm(j_over_ep, k1);
-    let v0 = C64::new(asn.im / (N as f64), -asn.re / (N as f64)); // -j * asn / N
+impl FirHistory {
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        match self {
+            Self::Arena(slice) => slice.as_mut_slice(),
+            Self::Standalone(boxed) => boxed.as_mut_slice(),
+        }
+    }
 
-    // Distribute the even-order DC passband gain factor gp across the 4 sections
-    let per_sec_dc_gain = libm::pow(gp, 0.25);
+    #[inline]
+    fn volatile_zeroize(&mut self) {
+        match self {
+            Self::Arena(slice) => slice.volatile_zeroize(),
+            Self::Standalone(boxed) => boxed.as_mut_slice().zeroize(),
+        }
+    }
+}
 
-    core::array::from_fn(|i| {
-        let ui = (2 * i + 1) as f64 / (N as f64);
-        // Zero frequency: zeta_i = cd(ui * K, k), wz_i = 1 / (k * zeta_i)
-        let zeta = elliptic_cd_complex(C64::new(ui, 0.0), k).re;
-        let wz = 1.0 / (k * zeta);
-        let wz_sq = wz * wz;
-
-        // Pole: sp_i = j * cd((ui - j * v0) * K, k)
-        let u_complex = C64::new(ui, -v0.re);
-        let cd_p = elliptic_cd_complex(u_complex, k);
-        let sp = C64::new(-cd_p.im, cd_p.re); // j * cd_p
-
-        // Ensure left-half-plane pole: c1 = -2 * Re(sp) > 0, c0 = |sp|^2
-        let c1 = -2.0 * sp.re;
-        let c0 = sp.norm_sq();
-        BiquadSection::from_analog_sos(wp, wz_sq, c1, c0, per_sec_dc_gain)
-    })
+#[derive(Debug)]
+enum LpfStage {
+    Butterworth([BiquadSection; 4]),
+    BrickwallFir {
+        history: FirHistory,
+        write_idx: usize,
+    },
 }
 
 /// Stage 1 anti-fingerprinting brickwall filter chain (`48,000 Hz` native):
 /// - Sub-audible 2nd-order Butterworth HPF (`20.0 Hz`, `Q = 1/sqrt(2)`)
-/// - Ultrasonic 8th-order LPF (`4` cascaded DF2T biquad sections)
-#[derive(Debug, Clone)]
+/// - Ultrasonic LPF: either 8th-order Butterworth IIR or linear-phase symmetric
+///   127-tap Kaiser brickwall FIR (`simd::fir_convolve_64`)
+/// - Optional 5-band broadcast [`VocalEqChain`] (`bypass_vocal_eq = false`)
+#[derive(Debug)]
 pub struct AntiFingerprintFilterChain {
     hpf: BiquadSection,
-    lpf: [BiquadSection; 4],
+    lpf: LpfStage,
+    vocal_eq: VocalEqChain,
+    bypass_vocal_eq: bool,
 }
 
 impl AntiFingerprintFilterChain {
     /// Creates the exact `docs/ARCHITECTURE.md` Section 5.1.1 & 5.1.2 filter chain:
     /// - 2nd-order Butterworth HPF at `20.0 Hz`, `Q = 1 / sqrt(2)`
     /// - 8th-order Butterworth LPF at `20,000.0 Hz` using `BUTTERWORTH_8TH_Q`
+    /// - Vocal EQ bypassed by default (`bypass_vocal_eq = true`)
     pub fn new() -> Self {
         Self::with_sample_rate(NATIVE_SAMPLE_RATE_HZ)
     }
@@ -357,51 +468,172 @@ impl AntiFingerprintFilterChain {
     pub fn with_sample_rate(fs_hz: f64) -> Self {
         let q_hpf = 1.0 / libm::sqrt(2.0);
         let hpf = BiquadSection::butterworth_hpf(HPF_CUTOFF_HZ, fs_hz, q_hpf);
-        let lpf = [
+        let lpf = LpfStage::Butterworth([
             BiquadSection::butterworth_lpf(LPF_CUTOFF_HZ, fs_hz, BUTTERWORTH_8TH_Q[0]),
             BiquadSection::butterworth_lpf(LPF_CUTOFF_HZ, fs_hz, BUTTERWORTH_8TH_Q[1]),
             BiquadSection::butterworth_lpf(LPF_CUTOFF_HZ, fs_hz, BUTTERWORTH_8TH_Q[2]),
             BiquadSection::butterworth_lpf(LPF_CUTOFF_HZ, fs_hz, BUTTERWORTH_8TH_Q[3]),
-        ];
-        Self { hpf, lpf }
+        ]);
+        Self {
+            hpf,
+            lpf,
+            vocal_eq: VocalEqChain::with_sample_rate(fs_hz),
+            bypass_vocal_eq: true,
+        }
     }
 
-    /// Creates an 8th-order Elliptic (Cauer) ultrasonic brickwall variant with the
-    /// same 20 Hz Butterworth HPF and 4 DF2T biquad LPF sections achieving `< 0.05 dB`
-    /// passband ripple up to `19.5 kHz` and `> 65 dB` attenuation at `>= 21.5 kHz`.
-    pub fn new_brickwall_elliptic() -> Self {
+    /// Creates a linear-phase symmetric 127-tap ultrasonic brickwall FIR filter chain
+    /// (zero-padded to 128 taps and executed via two `simd::fir_convolve_64` calls)
+    /// achieving `< 0.05 dB` passband ripple up to `19.5 kHz`, flat FIR group delay,
+    /// and `> 65.0 dB` attenuation at `>= 21.5 kHz`.
+    ///
+    /// When `history` is `Some`, uses the caller-supplied `ArenaF32Slice` (`len >= 256`).
+    /// When `history` is `None`, pre-allocates a standalone 256-sample double-buffered ring.
+    pub fn new_brickwall_fir(history: Option<ArenaF32Slice>) -> Result<Self, Error> {
+        let fir_history = match history {
+            Some(slice) => {
+                if slice.len() < BRICKWALL_FIR_RING_LEN {
+                    return Err(Error::InvalidArg);
+                }
+                FirHistory::Arena(slice)
+            }
+            None => FirHistory::Standalone(Box::new([0.0_f32; BRICKWALL_FIR_RING_LEN])),
+        };
         let q_hpf = 1.0 / libm::sqrt(2.0);
         let hpf = BiquadSection::butterworth_hpf(HPF_CUTOFF_HZ, NATIVE_SAMPLE_RATE_HZ, q_hpf);
-        let lpf = design_elliptic_8th_lpf(19_500.0, 21_500.0, NATIVE_SAMPLE_RATE_HZ);
-        Self { hpf, lpf }
+        Ok(Self {
+            hpf,
+            lpf: LpfStage::BrickwallFir {
+                history: fir_history,
+                write_idx: 0,
+            },
+            vocal_eq: VocalEqChain::new(),
+            bypass_vocal_eq: true,
+        })
     }
 
-    /// Processes a single audio sample through the HPF + 4-stage LPF cascade.
+    /// Carves a 256-sample (`1 KiB`) 64-byte-aligned circular history region from `arena`
+    /// and constructs a linear-phase ultrasonic brickwall FIR filter chain.
+    pub fn new_brickwall_fir_in_arena(arena: &mut ArenaPool) -> Result<Self, Error> {
+        let slice = arena.alloc_f32_region(BRICKWALL_FIR_RING_LEN)?;
+        Self::new_brickwall_fir(Some(slice))
+    }
+
+    /// Constructs a standalone linear-phase ultrasonic brickwall FIR filter chain
+    /// without an external [`ArenaPool`].
+    pub fn new_brickwall_fir_standalone() -> Self {
+        let q_hpf = 1.0 / libm::sqrt(2.0);
+        let hpf = BiquadSection::butterworth_hpf(HPF_CUTOFF_HZ, NATIVE_SAMPLE_RATE_HZ, q_hpf);
+        Self {
+            hpf,
+            lpf: LpfStage::BrickwallFir {
+                history: FirHistory::Standalone(Box::new([0.0_f32; BRICKWALL_FIR_RING_LEN])),
+                write_idx: 0,
+            },
+            vocal_eq: VocalEqChain::new(),
+            bypass_vocal_eq: true,
+        }
+    }
+
+    /// Configures whether the 5-band broadcast [`VocalEqChain`] is bypassed.
+    #[inline]
+    pub fn with_bypass_vocal_eq(mut self, bypass: bool) -> Self {
+        self.bypass_vocal_eq = bypass;
+        self
+    }
+
+    /// Updates `bypass_vocal_eq` in place without allocating.
+    #[inline]
+    pub fn set_bypass_vocal_eq(&mut self, bypass: bool) {
+        self.bypass_vocal_eq = bypass;
+    }
+
+    /// Returns `true` if the 5-band broadcast [`VocalEqChain`] is currently bypassed.
+    #[inline]
+    pub const fn is_vocal_eq_bypassed(&self) -> bool {
+        self.bypass_vocal_eq
+    }
+
+    /// Processes a single audio sample through HPF + LPF (+ Vocal EQ when enabled).
     #[inline]
     pub fn process_sample(&mut self, x: f32) -> f32 {
         let mut y = self.hpf.process_sample(x);
-        y = self.lpf[0].process_sample(y);
-        y = self.lpf[1].process_sample(y);
-        y = self.lpf[2].process_sample(y);
-        self.lpf[3].process_sample(y)
+        y = match &mut self.lpf {
+            LpfStage::Butterworth(secs) => {
+                y = secs[0].process_sample(y);
+                y = secs[1].process_sample(y);
+                y = secs[2].process_sample(y);
+                secs[3].process_sample(y)
+            }
+            LpfStage::BrickwallFir { history, write_idx } => {
+                Self::process_fir_sample(history, write_idx, y + ANTI_DENORMAL_OFFSET)
+            }
+        };
+        if !self.bypass_vocal_eq {
+            y = self.vocal_eq.process_sample(y);
+        }
+        y
+    }
+
+    #[inline]
+    fn process_fir_sample(history: &mut FirHistory, write_idx: &mut usize, sample: f32) -> f32 {
+        let buf = history.as_mut_slice();
+        let w = *write_idx;
+        buf[w] = sample;
+        buf[w + BRICKWALL_FIR_PADDED_TAPS] = sample;
+        let next_w = (w + 1) & (BRICKWALL_FIR_PADDED_TAPS - 1);
+        *write_idx = next_w;
+
+        let lo = match <&[f32; 64]>::try_from(&buf[next_w..next_w + 64]) {
+            Ok(s) => s,
+            Err(_) => return 0.0,
+        };
+        let hi = match <&[f32; 64]>::try_from(&buf[next_w + 64..next_w + 128]) {
+            Ok(s) => s,
+            Err(_) => return 0.0,
+        };
+        crate::simd::fir_convolve_64(lo, &BRICKWALL_FIR_COEFFS_LO)
+            + crate::simd::fir_convolve_64(hi, &BRICKWALL_FIR_COEFFS_HI)
     }
 
     /// Processes a frame in-place with zero heap allocations.
     #[inline]
     pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        let _ftz = FtzGuard::enter();
         self.hpf.process_in_place(samples);
-        for sec in self.lpf.iter_mut() {
-            sec.process_in_place(samples);
+        match &mut self.lpf {
+            LpfStage::Butterworth(secs) => {
+                for sec in secs.iter_mut() {
+                    sec.process_in_place(samples);
+                }
+            }
+            LpfStage::BrickwallFir { history, write_idx } => {
+                for s in samples.iter_mut() {
+                    *s = Self::process_fir_sample(history, write_idx, *s + ANTI_DENORMAL_OFFSET);
+                }
+            }
+        }
+        if !self.bypass_vocal_eq {
+            self.vocal_eq.process_in_place(samples);
         }
     }
 
-    /// Resets and zeroizes all biquad filter delay states.
+    /// Resets and zeroizes all filter delay states.
     #[inline]
     pub fn reset(&mut self) {
         self.hpf.reset();
-        for sec in self.lpf.iter_mut() {
-            sec.reset();
+        match &mut self.lpf {
+            LpfStage::Butterworth(secs) => {
+                for sec in secs.iter_mut() {
+                    sec.reset();
+                }
+            }
+            LpfStage::BrickwallFir { history, write_idx } => {
+                history.volatile_zeroize();
+                *write_idx = 0;
+            }
         }
+        self.vocal_eq.reset();
     }
 }
 
@@ -414,9 +646,13 @@ impl Default for AntiFingerprintFilterChain {
 impl Zeroize for AntiFingerprintFilterChain {
     #[inline]
     fn zeroize(&mut self) {
-        self.hpf.zeroize();
-        for sec in self.lpf.iter_mut() {
-            sec.zeroize();
-        }
+        self.reset();
+    }
+}
+
+impl Drop for AntiFingerprintFilterChain {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }

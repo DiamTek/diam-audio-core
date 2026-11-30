@@ -8,70 +8,238 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Linux x86_64 (Nightly + Stable Compat)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rustfmt, rust-src
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Format & Clippy Gate
+        id: clippy
+        run: |
+          python3 -c '
+          import pathlib, subprocess, sys
+          bad = []
+          for p in sorted(pathlib.Path(".").rglob("*.rs")):
+              if "target" in p.parts:
+                  continue
+              raw = p.read_bytes().replace(b"\r\n", b"\n")
+              if raw.endswith(b"\n"):
+                  bad.append(f"{p}: trailing EOF newline violates AGENTS.md")
+                  continue
+              res = subprocess.run(["rustfmt", "--edition", "2024", "--emit", "stdout"], input=raw + b"\n", capture_output=True)
+              if res.returncode != 0:
+                  bad.append(f"{p}: rustfmt error")
+                  continue
+              expected = res.stdout.replace(b"\r\n", b"\n")
+              if expected.endswith(b"\n"):
+                  expected = expected[:-1]
+              if raw != expected:
+                  bad.append(f"{p}: formatting mismatch (run cargo fmt --all and strip EOF newline)")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          '
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Workspace & PipeWire Release Tests
+        id: tests
+        run: |
+          cargo test --workspace --release --locked
+          cargo test -p diam-audio-io --all-features --release --locked
+      - name: Exhaustive Loom SPSC Concurrency Proof
+        id: loom
+        run: RUSTFLAGS="--cfg loom" cargo test -p diam-audio-core --release --locked loom_spsc_concurrency
+      - name: Zero-Alloc, Privacy Invariants & Adversarial Security Pentest
+        id: pentest
+        run: |
+          cargo test -p diam-audio-core --release --locked --test zero_alloc_and_privacy_invariants
+          cargo test --workspace --test security_pentest --release --locked
+          cargo test -p diam-audio-ffi --features android-jni --test security_pentest --release --locked
+      - name: Cargo Package Isolation Check
+        id: pkg
+        run: cargo package --workspace --no-verify --allow-dirty --locked
+      - name: Real-Time Jitter Benchmark (< 2.0 ms P99.99 Budget)
+        id: bench
+        run: cargo run --release --locked -p diam-audio-cli -- bench --sample-rate 48000 --frame-ms 10 --iterations 10000 --budget-ms 2.0
+      - name: Stable Edition 2024 Compatibility Check
+        id: stable
+        run: cargo +stable check --workspace --all-targets --locked
+      - name: Offline Trainer Format Verification & Fuzz Target Check
+        id: extras
+        run: |
+          python3 tools/train_ns_weights.py --verify-format crates/diam-audio-core/weights/diam_ns_gru_int8.bin
+          cargo check --manifest-path fuzz/Cargo.toml --all-targets
+      - name: Publish Linux Summary
+        if: always()
+        run: |
+          {
+            echo "### Linux x86_64 Verification"
+            echo "| Gate | Status |"
+            echo "| --- | --- |"
+            echo "| Clippy + Format | ${{ steps.clippy.outcome }} |"
+            echo "| Workspace & PipeWire Tests | ${{ steps.tests.outcome }} |"
+            echo "| Loom SPSC Concurrency Proof | ${{ steps.loom.outcome }} |"
+            echo "| Privacy & Security Pentest | ${{ steps.pentest.outcome }} |"
+            echo "| Cargo Package Isolation | ${{ steps.pkg.outcome }} |"
+            echo "| RT Latency (< 2.0 ms P99.99) | ${{ steps.bench.outcome }} |"
+            echo "| Stable Rust Compat Check | ${{ steps.stable.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows x86_64 MSVC (Nightly)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy
-          targets: aarch64-linux-android, wasm32-unknown-unknown
-      - name: Run Clippy Across Workspace & Features
-        id: clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Run Core, Codec, FFI, IO & CLI Release Tests
+      - name: Workspace, WASAPI & Pentest Release Suite
         id: tests
-        run: cargo test --workspace --release --locked
-      - name: Run RFC 6716 Conformance Suite
-        id: conformance
-        run: cargo test -p diam-audio-codec --test rfc6716_conformance --release --locked
-      - name: Run Optional OS Audio IO & Android JNI Feature Tests
-        id: io_jni
         run: |
-          cargo test -p diam-audio-ffi --features android-jni --release --locked
+          cargo test --workspace --release --locked
           cargo test -p diam-audio-io --all-features --release --locked
-      - name: Run Zero-Allocation & Privacy Invariant Gates
-        id: privacy
-        run: cargo test -p diam-audio-core --release --locked --test zero_alloc_and_privacy_invariants
-      - name: Verify Multi-Target Cross-Compilation (Android ARM64 & Wasm32)
-        id: cross
+          cargo test --workspace --test security_pentest --release --locked
+      - name: Build Stripped Release Binaries, Check < 3.5 MB & Audit PE Imports
+        id: pe_audit
+        shell: pwsh
         run: |
-          cargo check -p diam-audio-ffi --features "android-jni,io-aaudio" --target aarch64-linux-android --locked
-          cargo check -p diam-audio-core -p diam-audio-codec --target wasm32-unknown-unknown --locked
-      - name: Verify Fuzz Target Compiles
-        id: fuzz
-        run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
-      - name: Run Real-Time Jitter Benchmark Smoke Check
+          cargo build --release --workspace --locked
+          ./scripts/package_release.ps1 -SkipBuild
+      - name: Real-Time Benchmark Smoke Check
         id: bench
         run: cargo run --release --locked -p diam-audio-cli -- bench --sample-rate 48000 --frame-ms 10 --iterations 10000 --budget-ms 0
-      - name: Verify Benchmark Target Compiles
-        run: cargo bench -p diam-audio-core --no-run --locked
-      - name: Verify Offline NS Trainer Script Format Check
-        id: trainer
-        run: python3 tools/train_ns_weights.py --verify-format weights/diam_ns_gru_int8.bin || python tools/train_ns_weights.py --verify-format weights/diam_ns_gru_int8.bin
-      - name: Verify Release Workspace Build
-        id: build
-        run: cargo build --release --workspace --locked
-      - name: Publish CI Summary Table
+      - name: Publish Windows Summary
         if: always()
         shell: bash
         run: |
           {
-            echo "### DiamTek CI Verification (${{ matrix.os }})"
-            echo ""
-            echo "| Check | Status |"
+            echo "### Windows x86_64 Verification"
+            echo "| Gate | Status |"
             echo "| --- | --- |"
-            echo "| Clippy (--all-targets --all-features -D warnings) | ${{ steps.clippy.outcome || 'completed' }} |"
-            echo "| Workspace Release Tests | ${{ steps.tests.outcome || 'completed' }} |"
-            echo "| RFC 6716 Conformance | ${{ steps.conformance.outcome || 'completed' }} |"
-            echo "| Android JNI & OS Audio IO | ${{ steps.io_jni.outcome || 'completed' }} |"
-            echo "| Zero-Alloc & Privacy Invariants | ${{ steps.privacy.outcome || 'completed' }} |"
-            echo "| Cross-Targets (aarch64-linux-android, wasm32) | ${{ steps.cross.outcome || 'completed' }} |"
-            echo "| Fuzz Target (fuzz_decode_packet) | ${{ steps.fuzz.outcome || 'completed' }} |"
-            echo "| Offline NS Trainer Format Check | ${{ steps.trainer.outcome || 'completed' }} |"
-            echo "| Release Workspace Build | ${{ steps.build.outcome || 'completed' }} |"
+            echo "| Workspace, WASAPI & Pentest | ${{ steps.tests.outcome }} |"
+            echo "| Stripped Size (< 3.5 MB) & PE Imports | ${{ steps.pe_audit.outcome }} |"
+            echo "| RT Benchmark Smoke Check | ${{ steps.bench.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  macos_arm64:
+    name: macOS Apple Silicon NEON (Nightly)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Core, Codec & FFI Release Suite (NEON)
+        id: neon_tests
+        run: |
+          cargo test -p diam-audio-core -p diam-audio-codec -p diam-audio-ffi --release --locked
+          cargo test -p diam-audio-core --release --locked --test dsp_frequency_and_snr
+      - name: Apple Silicon RT Benchmark (< 2.0 ms P99.99)
+        id: neon_bench
+        run: cargo run --release --locked -p diam-audio-cli -- bench --sample-rate 48000 --frame-ms 10 --iterations 10000 --budget-ms 2.0
+      - name: Publish macOS NEON Summary
+        if: always()
+        run: |
+          {
+            echo "### macOS ARM64 NEON Verification"
+            echo "| Gate | Status |"
+            echo "| --- | --- |"
+            echo "| NEON Parity & Core/Codec/FFI Tests | ${{ steps.neon_tests.outcome }} |"
+            echo "| ARM64 RT Latency (< 2.0 ms P99.99) | ${{ steps.neon_bench.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  android:
+    name: Android & GrapheneOS Targets (Nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - name: Check Android ARM64 & ARMv7 Crates
+        id: android_check
+        run: |
+          cargo check -p diam-audio-ffi --features "android-jni,io-aaudio" --target aarch64-linux-android --locked
+          cargo check -p diam-audio-ffi --features "android-jni,io-aaudio" --target armv7-linux-androideabi --locked
+      - name: Build Android ARM64 Shared Library & Audit ELF Symbols
+        id: android_elf
+        run: |
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)}}"
+          if [ -n "$NDK_ROOT" ] && [ -d "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            TOOLCHAIN_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN_BIN/aarch64-linux-android29-clang"
+            export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN_BIN/armv7a-linux-androideabi29-clang"
+            cargo build -p diam-audio-ffi --features "android-jni,io-aaudio" --target aarch64-linux-android --release --locked
+            cargo build -p diam-audio-ffi --features "android-jni,io-aaudio" --target armv7-linux-androideabi --release --locked
+            "$TOOLCHAIN_BIN/llvm-readelf" -d target/aarch64-linux-android/release/libdiamaudio.so
+            ! "$TOOLCHAIN_BIN/llvm-readelf" -d target/aarch64-linux-android/release/libdiamaudio.so | grep -q "libstdc++"
+            "$TOOLCHAIN_BIN/llvm-nm" -D target/aarch64-linux-android/release/libdiamaudio.so | grep -q "diam_pipeline_push_jitter_packet"
+            "$TOOLCHAIN_BIN/llvm-nm" -D target/aarch64-linux-android/release/libdiamaudio.so | grep -q "Java_com_diamtek_audio_DiamAudio_nativeSetAudioRouteDeviceIds"
+          else
+            echo "Android NDK not present; cargo check verified clean cross-compilation."
+          fi
+      - name: Publish Android Summary
+        if: always()
+        run: |
+          {
+            echo "### Android / GrapheneOS Cross-Compile"
+            echo "| Gate | Status |"
+            echo "| --- | --- |"
+            echo "| Cargo Check ARM64 & ARMv7 | ${{ steps.android_check.outcome }} |"
+            echo "| ELF Dynamic/Symbol Audit | ${{ steps.android_elf.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  embedded_wasm:
+    name: Embedded ARMv7E-M & Wasm32 no_std (Nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: wasm32-unknown-unknown, thumbv7em-none-eabihf
+      - name: Verify Zero std Leakage on Bare-Metal & Wasm Targets
+        id: nostd
+        run: |
+          cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target thumbv7em-none-eabihf --locked
+      - name: Publish no_std Summary
+        if: always()
+        run: |
+          {
+            echo "### Embedded & WebAssembly no_std"
+            echo "| Gate | Status |"
+            echo "| --- | --- |"
+            echo "| Wasm32 & Cortex-M7 Check | ${{ steps.nostd.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  miri_asan:
+    name: Miri UB & AddressSanitizer Gate (Nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Run Miri on ArenaPool, SpscRingBuffer & JitterBuffer
+        id: miri
+        run: |
+          cargo +nightly miri test -p diam-audio-core --lib arena --locked
+          cargo +nightly miri test -p diam-audio-core --lib spsc --locked
+          cargo +nightly miri test -p diam-audio-core --lib jitter --locked
+      - name: Run AddressSanitizer on ArenaPool, SpscRingBuffer & JitterBuffer
+        id: asan
+        run: |
+          RUSTFLAGS="-Z sanitizer=address" cargo +nightly test --target x86_64-unknown-linux-gnu -p diam-audio-core --lib arena --locked
+          RUSTFLAGS="-Z sanitizer=address" cargo +nightly test --target x86_64-unknown-linux-gnu -p diam-audio-core --lib spsc --locked
+          RUSTFLAGS="-Z sanitizer=address" cargo +nightly test --target x86_64-unknown-linux-gnu -p diam-audio-core --lib jitter --locked
+      - name: Publish Sanitizer Summary
+        if: always()
+        run: |
+          {
+            echo "### Miri & AddressSanitizer Verification"
+            echo "| Gate | Status |"
+            echo "| --- | --- |"
+            echo "| Miri (arena, spsc, jitter) | ${{ steps.miri.outcome }} |"
+            echo "| ASan (arena, spsc, jitter) | ${{ steps.asan.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"

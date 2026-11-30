@@ -1,8 +1,29 @@
 #![deny(unsafe_code)]
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 
-use diam_audio_core::{Error as CoreError, PipelineConfig};
+use diam_audio_core::{Error as CoreError, PipelineConfig, PopOutcome};
+
+/// Live opaque pipeline handle registry protecting `diam_pipeline_destroy` against
+/// double-destroy and concurrent multi-threaded destroy races without touching hot-path audio.
+static LIVE_PIPELINE_HANDLES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+#[inline]
+fn register_live_handle(ptr: *mut DiamPipeline) {
+    if let Ok(mut guard) = LIVE_PIPELINE_HANDLES.lock() {
+        guard.insert(ptr as usize);
+    }
+}
+
+#[inline]
+fn take_live_handle(ptr: *mut DiamPipeline) -> bool {
+    match LIVE_PIPELINE_HANDLES.lock() {
+        Ok(mut guard) => guard.remove(&(ptr as usize)),
+        Err(poisoned) => poisoned.into_inner().remove(&(ptr as usize)),
+    }
+}
 
 #[cfg(feature = "io-aaudio")]
 pub use diam_audio_io as io;
@@ -50,6 +71,17 @@ pub enum DiamDiagFlags {
     DIAM_FLAG_SIMD_AVX2 = 1 << 2,
     DIAM_FLAG_SIMD_NEON = 1 << 3,
     DIAM_FLAG_PRIVACY_STRICT = 1 << 4,
+}
+
+/// Jitter buffer playout outcome matching `DiamJitterOutcome` in `include/diamaudio.h`.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiamJitterOutcome {
+    DIAM_JITTER_BUFFERING = 0,
+    DIAM_JITTER_DECODED = 1,
+    DIAM_JITTER_FEC = 2,
+    DIAM_JITTER_PLC = 3,
 }
 
 /// Opaque pipeline handle exposed across the C11 ABI.
@@ -124,11 +156,13 @@ pub unsafe extern "C" fn diam_pipeline_create(
             bitrate_bps,
             fixed_packet_bytes,
             privacy_strict: privacy_strict != 0,
+            bypass_vocal_eq: false,
         };
 
         match create_boxed_pipeline(cfg) {
             Ok(boxed) => {
                 let ptr = Box::into_raw(boxed);
+                register_live_handle(ptr);
                 unsafe {
                     *out_pipeline = ptr;
                 }
@@ -182,11 +216,6 @@ pub unsafe extern "C" fn diam_pipeline_process_encode(
     out_bytes_written: *mut usize,
 ) -> DiamStatus {
     catch_unwind(AssertUnwindSafe(|| {
-        if !out_bytes_written.is_null() && is_aligned_for(out_bytes_written) {
-            unsafe {
-                *out_bytes_written = 0;
-            }
-        }
         if pipeline.is_null()
             || !is_aligned_for(pipeline)
             || near_end_pcm.is_null()
@@ -194,37 +223,70 @@ pub unsafe extern "C" fn diam_pipeline_process_encode(
             || out_packet.is_null()
             || out_bytes_written.is_null()
             || !is_aligned_for(out_bytes_written)
+            || out_packet_cap > isize::MAX as usize
         {
+            if !out_bytes_written.is_null()
+                && is_aligned_for(out_bytes_written)
+                && (out_packet.is_null()
+                    || out_packet_cap > isize::MAX as usize
+                    || !ranges_overlap(
+                        out_packet as usize,
+                        out_packet_cap,
+                        out_bytes_written as usize,
+                        core::mem::size_of::<usize>(),
+                    ))
+            {
+                unsafe {
+                    *out_bytes_written = 0;
+                }
+            }
             return DiamStatus::DIAM_ERR_INVALID_ARG;
         }
         if !far_end_ref.is_null() && !is_aligned_for(far_end_ref) {
-            return DiamStatus::DIAM_ERR_INVALID_ARG;
-        }
-        if out_packet_cap > isize::MAX as usize {
+            if !ranges_overlap(
+                out_packet as usize,
+                out_packet_cap,
+                out_bytes_written as usize,
+                core::mem::size_of::<usize>(),
+            ) {
+                unsafe {
+                    *out_bytes_written = 0;
+                }
+            }
             return DiamStatus::DIAM_ERR_INVALID_ARG;
         }
 
         let p = unsafe { &mut *pipeline };
         let cfg = p.inner.state().config;
         let expected_per_channel = cfg.io_samples_per_channel();
-        if num_samples_per_channel != expected_per_channel {
-            return DiamStatus::DIAM_ERR_INVALID_ARG;
-        }
-
         let total_samples = expected_per_channel * (cfg.channels as usize);
         let pcm_bytes = total_samples * core::mem::size_of::<f32>();
         let near_addr = near_end_pcm as usize;
         let out_addr = out_packet as usize;
-        if ranges_overlap(near_addr, pcm_bytes, out_addr, out_packet_cap) {
+        let written_addr = out_bytes_written as usize;
+        let written_bytes = core::mem::size_of::<usize>();
+
+        if ranges_overlap(near_addr, pcm_bytes, out_addr, out_packet_cap)
+            || ranges_overlap(near_addr, pcm_bytes, written_addr, written_bytes)
+            || ranges_overlap(out_addr, out_packet_cap, written_addr, written_bytes)
+        {
             return DiamStatus::DIAM_ERR_INVALID_ARG;
         }
         if !far_end_ref.is_null() {
             let far_addr = far_end_ref as usize;
             if ranges_overlap(near_addr, pcm_bytes, far_addr, pcm_bytes)
                 || ranges_overlap(out_addr, out_packet_cap, far_addr, pcm_bytes)
+                || ranges_overlap(far_addr, pcm_bytes, written_addr, written_bytes)
             {
                 return DiamStatus::DIAM_ERR_INVALID_ARG;
             }
+        }
+
+        unsafe {
+            *out_bytes_written = 0;
+        }
+        if num_samples_per_channel != expected_per_channel {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
         }
 
         let near_slice = unsafe { core::slice::from_raw_parts_mut(near_end_pcm, total_samples) };
@@ -271,37 +333,55 @@ pub unsafe extern "C" fn diam_pipeline_process_decode(
     out_samples_written: *mut usize,
 ) -> DiamStatus {
     catch_unwind(AssertUnwindSafe(|| {
-        if !out_samples_written.is_null() && is_aligned_for(out_samples_written) {
-            unsafe {
-                *out_samples_written = 0;
-            }
-        }
         if pipeline.is_null()
             || !is_aligned_for(pipeline)
             || out_pcm.is_null()
             || !is_aligned_for(out_pcm)
             || out_samples_written.is_null()
             || !is_aligned_for(out_samples_written)
-        {
-            return DiamStatus::DIAM_ERR_INVALID_ARG;
-        }
-        if in_packet.is_null() && in_packet_len != 0 {
-            return DiamStatus::DIAM_ERR_INVALID_ARG;
-        }
-        if in_packet_len > isize::MAX as usize
+            || (in_packet.is_null() && in_packet_len != 0)
+            || in_packet_len > isize::MAX as usize
             || out_pcm_cap_samples > (isize::MAX as usize) / core::mem::size_of::<f32>()
         {
+            if !out_samples_written.is_null() && is_aligned_for(out_samples_written) {
+                let sw_addr = out_samples_written as usize;
+                let sw_bytes = core::mem::size_of::<usize>();
+                let overlaps_in = !in_packet.is_null()
+                    && in_packet_len <= isize::MAX as usize
+                    && ranges_overlap(in_packet as usize, in_packet_len, sw_addr, sw_bytes);
+                let overlaps_out = !out_pcm.is_null()
+                    && out_pcm_cap_samples <= (isize::MAX as usize) / core::mem::size_of::<f32>()
+                    && ranges_overlap(
+                        out_pcm as usize,
+                        out_pcm_cap_samples * core::mem::size_of::<f32>(),
+                        sw_addr,
+                        sw_bytes,
+                    );
+                if !overlaps_in && !overlaps_out {
+                    unsafe {
+                        *out_samples_written = 0;
+                    }
+                }
+            }
             return DiamStatus::DIAM_ERR_INVALID_ARG;
         }
-        if !in_packet.is_null()
-            && ranges_overlap(
-                in_packet as usize,
-                in_packet_len,
-                out_pcm as usize,
-                out_pcm_cap_samples * core::mem::size_of::<f32>(),
-            )
+        let pcm_bytes = out_pcm_cap_samples * core::mem::size_of::<f32>();
+        let sw_addr = out_samples_written as usize;
+        let sw_bytes = core::mem::size_of::<usize>();
+        if ranges_overlap(out_pcm as usize, pcm_bytes, sw_addr, sw_bytes)
+            || (!in_packet.is_null()
+                && (ranges_overlap(
+                    in_packet as usize,
+                    in_packet_len,
+                    out_pcm as usize,
+                    pcm_bytes,
+                ) || ranges_overlap(in_packet as usize, in_packet_len, sw_addr, sw_bytes)))
         {
             return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+
+        unsafe {
+            *out_samples_written = 0;
         }
 
         let p = unsafe { &mut *pipeline };
@@ -357,6 +437,236 @@ pub unsafe extern "C" fn diam_pipeline_report_buffer_fill(
     .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC)
 }
 
+/// Inserts an encoded packet into the pipeline's arena-backed [`diam_audio_core::JitterBuffer`].
+///
+/// # Safety
+///
+/// - `pipeline` must be a valid, uniquely accessed [`DiamPipeline`] pointer.
+/// - `in_packet` must point to `in_packet_len` readable bytes.
+/// - `out_accepted` may be NULL or point to a valid writable `u8`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn diam_pipeline_push_jitter_packet(
+    pipeline: *mut DiamPipeline,
+    seq: u32,
+    timestamp_48k: u32,
+    arrival_us: u64,
+    in_packet: *const u8,
+    in_packet_len: usize,
+    out_accepted: *mut u8,
+) -> DiamStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if pipeline.is_null()
+            || !is_aligned_for(pipeline)
+            || in_packet.is_null()
+            || in_packet_len == 0
+            || in_packet_len > isize::MAX as usize
+        {
+            if !out_accepted.is_null()
+                && (in_packet.is_null()
+                    || in_packet_len == 0
+                    || in_packet_len > isize::MAX as usize
+                    || !ranges_overlap(in_packet as usize, in_packet_len, out_accepted as usize, 1))
+            {
+                unsafe {
+                    *out_accepted = 0;
+                }
+            }
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        if !out_accepted.is_null()
+            && ranges_overlap(in_packet as usize, in_packet_len, out_accepted as usize, 1)
+        {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        if !out_accepted.is_null() {
+            unsafe {
+                *out_accepted = 0;
+            }
+        }
+
+        let p = unsafe { &mut *pipeline };
+        let pkt = unsafe { core::slice::from_raw_parts(in_packet, in_packet_len) };
+        match p
+            .inner
+            .push_jitter_packet(seq, timestamp_48k, arrival_us, pkt)
+        {
+            Ok(accepted) => {
+                if !out_accepted.is_null() {
+                    unsafe {
+                        *out_accepted = u8::from(accepted);
+                    }
+                }
+                DiamStatus::DIAM_OK
+            }
+            Err(err) => DiamStatus::from(err),
+        }
+    }))
+    .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC)
+}
+
+/// Pops and decodes the next playout frame from the pipeline's arena jitter buffer
+/// (invoking in-band LBRR FEC when packet `N` is missing and `N + 1` is buffered, or
+/// PLC when both are missing).
+///
+/// # Safety
+///
+/// - `pipeline` must be a valid, uniquely accessed [`DiamPipeline`] pointer.
+/// - `out_pcm` must point to `out_pcm_cap_samples` aligned writable `f32` samples.
+/// - `out_samples_written` must be a valid, aligned writable `usize` pointer.
+/// - `out_outcome` may be NULL or a valid, aligned writable `u32` pointer disjoint from `out_pcm` and `out_samples_written`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn diam_pipeline_pop_jitter_frame(
+    pipeline: *mut DiamPipeline,
+    out_pcm: *mut f32,
+    out_pcm_cap_samples: usize,
+    out_samples_written: *mut usize,
+    out_outcome: *mut u32,
+) -> DiamStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if pipeline.is_null()
+            || !is_aligned_for(pipeline)
+            || out_pcm.is_null()
+            || !is_aligned_for(out_pcm)
+            || out_samples_written.is_null()
+            || !is_aligned_for(out_samples_written)
+            || (!out_outcome.is_null() && !is_aligned_for(out_outcome))
+            || out_pcm_cap_samples > (isize::MAX as usize) / core::mem::size_of::<f32>()
+        {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        let pcm_bytes = out_pcm_cap_samples * core::mem::size_of::<f32>();
+        if ranges_overlap(
+            out_pcm as usize,
+            pcm_bytes,
+            out_samples_written as usize,
+            core::mem::size_of::<usize>(),
+        ) {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        if !out_outcome.is_null()
+            && (ranges_overlap(
+                out_pcm as usize,
+                pcm_bytes,
+                out_outcome as usize,
+                core::mem::size_of::<u32>(),
+            ) || ranges_overlap(
+                out_samples_written as usize,
+                core::mem::size_of::<usize>(),
+                out_outcome as usize,
+                core::mem::size_of::<u32>(),
+            ))
+        {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+
+        unsafe {
+            *out_samples_written = 0;
+            if !out_outcome.is_null() {
+                *out_outcome = DiamJitterOutcome::DIAM_JITTER_BUFFERING as u32;
+            }
+        }
+
+        let p = unsafe { &mut *pipeline };
+        let out_slice = unsafe { core::slice::from_raw_parts_mut(out_pcm, out_pcm_cap_samples) };
+        match p.inner.pop_jitter_frame(out_slice) {
+            Ok(outcome) => {
+                let (code, written) = match outcome {
+                    PopOutcome::Buffering => (DiamJitterOutcome::DIAM_JITTER_BUFFERING, 0),
+                    PopOutcome::Decoded(n) => (DiamJitterOutcome::DIAM_JITTER_DECODED, n),
+                    PopOutcome::Fec(n) => (DiamJitterOutcome::DIAM_JITTER_FEC, n),
+                    PopOutcome::Plc(n) => (DiamJitterOutcome::DIAM_JITTER_PLC, n),
+                };
+                unsafe {
+                    *out_samples_written = written;
+                    if !out_outcome.is_null() {
+                        *out_outcome = code as u32;
+                    }
+                }
+                DiamStatus::DIAM_OK
+            }
+            Err(err) => DiamStatus::from(err),
+        }
+    }))
+    .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC)
+}
+
+/// Updates hardware capture/render routing device IDs (`0` = unspecified/default) on `pipeline`
+/// without tearing down cryptographic or DSP state.
+///
+/// # Safety
+///
+/// `pipeline` must be a valid, uniquely accessed [`DiamPipeline`] pointer.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn diam_pipeline_set_audio_route_device_ids(
+    pipeline: *mut DiamPipeline,
+    capture_device_id: i32,
+    render_device_id: i32,
+) -> DiamStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if pipeline.is_null() || !is_aligned_for(pipeline) {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        let p = unsafe { &mut *pipeline };
+        p.inner
+            .set_audio_route_device_ids(capture_device_id, render_device_id);
+        DiamStatus::DIAM_OK
+    }))
+    .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC)
+}
+
+/// Reads the currently configured hardware capture and render routing device IDs on `pipeline`.
+///
+/// # Safety
+///
+/// - `pipeline` must be a valid [`DiamPipeline`] pointer.
+/// - `out_capture_device_id` and `out_render_device_id` may be NULL or valid, aligned writable `i32` pointers.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn diam_pipeline_get_audio_route_device_ids(
+    pipeline: *const DiamPipeline,
+    out_capture_device_id: *mut i32,
+    out_render_device_id: *mut i32,
+) -> DiamStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if pipeline.is_null() || !is_aligned_for(pipeline) {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        if (!out_capture_device_id.is_null() && !is_aligned_for(out_capture_device_id))
+            || (!out_render_device_id.is_null() && !is_aligned_for(out_render_device_id))
+        {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        if !out_capture_device_id.is_null()
+            && !out_render_device_id.is_null()
+            && ranges_overlap(
+                out_capture_device_id as usize,
+                core::mem::size_of::<i32>(),
+                out_render_device_id as usize,
+                core::mem::size_of::<i32>(),
+            )
+        {
+            return DiamStatus::DIAM_ERR_INVALID_ARG;
+        }
+        let p = unsafe { &*pipeline };
+        let (cap_id, ren_id) = p.inner.audio_route_device_ids();
+        if !out_capture_device_id.is_null() {
+            unsafe {
+                *out_capture_device_id = cap_id;
+            }
+        }
+        if !out_render_device_id.is_null() {
+            unsafe {
+                *out_render_device_id = ren_id;
+            }
+        }
+        DiamStatus::DIAM_OK
+    }))
+    .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC)
+}
+
 /// Resets all filter states and scrubs intermediate scratchpads without reallocating.
 ///
 /// # Safety
@@ -380,16 +690,17 @@ pub unsafe extern "C" fn diam_pipeline_reset(pipeline: *mut DiamPipeline) -> Dia
 }
 
 /// Volatile-zeroizes the entire 256 KiB arena, unlocks pages, and frees pipeline memory.
+/// Safe against double-destroy and concurrent destroy races via live-handle tracking.
 ///
 /// # Safety
 ///
-/// `pipeline` must be either NULL or a valid [`DiamPipeline`] pointer returned by
-/// [`diam_pipeline_create`] that has not already been destroyed and is not concurrently accessed.
+/// `pipeline` must be either NULL or a pointer previously returned by [`diam_pipeline_create`]
+/// that is not currently executing inside another real-time call.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn diam_pipeline_destroy(pipeline: *mut DiamPipeline) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !pipeline.is_null() && is_aligned_for(pipeline) {
+        if !pipeline.is_null() && is_aligned_for(pipeline) && take_live_handle(pipeline) {
             unsafe {
                 drop(Box::from_raw(pipeline));
             }
@@ -424,10 +735,13 @@ mod android_jni {
         if vtable.is_null() {
             return None;
         }
-        let get_addr: FnGetDirectBufferAddress =
-            unsafe { core::mem::transmute(*vtable.add(JNI_GET_DIRECT_BUFFER_ADDRESS_IDX)) };
-        let get_cap: FnGetDirectBufferCapacity =
-            unsafe { core::mem::transmute(*vtable.add(JNI_GET_DIRECT_BUFFER_CAPACITY_IDX)) };
+        let raw_get_addr = unsafe { *vtable.add(JNI_GET_DIRECT_BUFFER_ADDRESS_IDX) };
+        let raw_get_cap = unsafe { *vtable.add(JNI_GET_DIRECT_BUFFER_CAPACITY_IDX) };
+        if raw_get_addr.is_null() || raw_get_cap.is_null() {
+            return None;
+        }
+        let get_addr: FnGetDirectBufferAddress = unsafe { core::mem::transmute(raw_get_addr) };
+        let get_cap: FnGetDirectBufferCapacity = unsafe { core::mem::transmute(raw_get_cap) };
 
         let ptr = unsafe { get_addr(env, buf) };
         let cap = unsafe { get_cap(env, buf) };
@@ -728,6 +1042,159 @@ mod android_jni {
         .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC as JInt)
     }
 
+    /// Inserts a QUIC packet into the pipeline's arena-backed jitter buffer over direct `ByteBuffer`.
+    /// Returns `1` if accepted, `0` if suppressed/duplicate, or negative `DiamStatus` on error.
+    ///
+    /// # Safety
+    ///
+    /// `env` must be valid, `handle` must be a live pipeline handle not concurrently accessed,
+    /// and `in_packet` must be a valid direct `ByteBuffer`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_diamtek_audio_DiamAudio_nativePushJitterPacket(
+        env: JniEnv,
+        _obj: JObject,
+        handle: JLong,
+        seq: JInt,
+        timestamp_48k: JInt,
+        arrival_us: JLong,
+        in_packet: JObject,
+        in_packet_len: JInt,
+    ) -> JInt {
+        catch_unwind(AssertUnwindSafe(|| {
+            let pipeline = handle as usize as *mut DiamPipeline;
+            if pipeline.is_null()
+                || !is_aligned_for(pipeline)
+                || in_packet.is_null()
+                || in_packet_len <= 0
+                || arrival_us < 0
+            {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            }
+            let Some((pkt_ptr, pkt_cap)) = (unsafe { direct_buffer_raw(env, in_packet) }) else {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            };
+            let req = in_packet_len as usize;
+            if pkt_cap < req {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            }
+            let mut accepted: u8 = 0;
+            let status = unsafe {
+                diam_pipeline_push_jitter_packet(
+                    pipeline,
+                    seq as u32,
+                    timestamp_48k as u32,
+                    arrival_us as u64,
+                    pkt_ptr,
+                    req,
+                    &mut accepted,
+                )
+            };
+            if status == DiamStatus::DIAM_OK {
+                JInt::from(accepted)
+            } else {
+                status as JInt
+            }
+        }))
+        .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC as JInt)
+    }
+
+    /// Pops and decodes the next jitter buffer frame into direct `ByteBuffer` `out_pcm`.
+    /// Optionally writes `[outcome_u32, samples_written_u32]` into direct `out_meta` (>= 8 bytes).
+    /// Returns `samples_written` (`0` during buffering, `>= 0` on success) or negative `DiamStatus`.
+    ///
+    /// # Safety
+    ///
+    /// `env` must be valid, `handle` must be live, `out_pcm` must be a direct `ByteBuffer`, and
+    /// `out_meta` may be null or a direct `ByteBuffer` of at least 8 bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_diamtek_audio_DiamAudio_nativePopJitterFrame(
+        env: JniEnv,
+        _obj: JObject,
+        handle: JLong,
+        out_pcm: JObject,
+        out_meta: JObject,
+    ) -> JInt {
+        catch_unwind(AssertUnwindSafe(|| {
+            let pipeline = handle as usize as *mut DiamPipeline;
+            if pipeline.is_null() || !is_aligned_for(pipeline) {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            }
+            let Some((out_ptr, out_cap)) = (unsafe { direct_buffer_raw(env, out_pcm) }) else {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            };
+            if !is_aligned_for(out_ptr.cast::<f32>()) {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            }
+            let meta_buf = if out_meta.is_null() {
+                None
+            } else {
+                let Some((mptr, mcap)) = (unsafe { direct_buffer_raw(env, out_meta) }) else {
+                    return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+                };
+                if mcap < 8
+                    || !is_aligned_for(mptr.cast::<i32>())
+                    || ranges_overlap(out_ptr as usize, out_cap, mptr as usize, 8)
+                {
+                    return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+                }
+                Some(mptr.cast::<i32>())
+            };
+
+            let out_cap_samples = out_cap / core::mem::size_of::<f32>();
+            let mut samples_written: usize = 0;
+            let mut outcome: u32 = 0;
+            let status = unsafe {
+                diam_pipeline_pop_jitter_frame(
+                    pipeline,
+                    out_ptr.cast::<f32>(),
+                    out_cap_samples,
+                    &mut samples_written,
+                    &mut outcome,
+                )
+            };
+            if status != DiamStatus::DIAM_OK {
+                return status as JInt;
+            }
+            let Ok(samples_i32) = i32::try_from(samples_written) else {
+                return DiamStatus::DIAM_ERR_INVALID_ARG as JInt;
+            };
+            if let Some(mptr) = meta_buf {
+                unsafe {
+                    *mptr = outcome as i32;
+                    *mptr.add(1) = samples_i32;
+                }
+            }
+            samples_i32
+        }))
+        .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC as JInt)
+    }
+
+    /// Updates Android/GrapheneOS audio route capture & render device IDs without losing DSP state.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be `0` or a live pipeline handle not concurrently accessed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_diamtek_audio_DiamAudio_nativeSetAudioRouteDeviceIds(
+        _env: JniEnv,
+        _obj: JObject,
+        handle: JLong,
+        capture_device_id: JInt,
+        render_device_id: JInt,
+    ) -> JInt {
+        catch_unwind(AssertUnwindSafe(|| {
+            let pipeline = handle as usize as *mut DiamPipeline;
+            unsafe {
+                diam_pipeline_set_audio_route_device_ids(
+                    pipeline,
+                    capture_device_id,
+                    render_device_id,
+                ) as JInt
+            }
+        }))
+        .unwrap_or(DiamStatus::DIAM_ERR_INTERNAL_PANIC as JInt)
+    }
+
     /// Volatile-zeroizes the 256 KiB arena, unlocks pages, and frees pipeline memory.
     ///
     /// # Safety
@@ -750,13 +1217,15 @@ mod android_jni {
 #[cfg(feature = "android-jni")]
 pub use android_jni::{
     Java_com_diamtek_audio_DiamAudio_nativeAbiVersion,
-    Java_com_diamtek_audio_DiamAudio_nativeCreate,
-    Java_com_diamtek_audio_DiamAudio_nativeDestroy,
+    Java_com_diamtek_audio_DiamAudio_nativeCreate, Java_com_diamtek_audio_DiamAudio_nativeDestroy,
     Java_com_diamtek_audio_DiamAudio_nativeDiagFlags,
+    Java_com_diamtek_audio_DiamAudio_nativePopJitterFrame,
     Java_com_diamtek_audio_DiamAudio_nativeProcessDecode,
     Java_com_diamtek_audio_DiamAudio_nativeProcessEncode,
+    Java_com_diamtek_audio_DiamAudio_nativePushJitterPacket,
     Java_com_diamtek_audio_DiamAudio_nativeReportBufferFill,
     Java_com_diamtek_audio_DiamAudio_nativeReset,
+    Java_com_diamtek_audio_DiamAudio_nativeSetAudioRouteDeviceIds,
 };
 
 #[cfg(test)]
@@ -914,7 +1383,7 @@ mod tests {
                 2,
                 20,
                 64_000,
-                120,
+                168,
                 1,
                 &mut pipeline,
             );
@@ -922,7 +1391,7 @@ mod tests {
 
             // 44.1 kHz * 20 ms = 882 samples/channel -> 1764 interleaved f32 samples
             let mut near_pcm = vec![0.1_f32; 882 * 2];
-            let mut packet = [0u8; 120];
+            let mut packet = [0u8; 168];
             let mut bytes_written = 0;
             let enc_status = diam_pipeline_process_encode(
                 pipeline,
@@ -934,7 +1403,7 @@ mod tests {
                 &mut bytes_written,
             );
             assert_eq!(enc_status, DiamStatus::DIAM_OK);
-            assert_eq!(bytes_written, 120);
+            assert_eq!(bytes_written, 168);
             assert!(near_pcm.iter().all(|&s| s.to_bits() == 0));
 
             let mut out_pcm = vec![0.0_f32; 882 * 2];
@@ -1200,7 +1669,7 @@ mod tests {
         for &rate in &rates {
             for &channels in &[1_u32, 2_u32] {
                 for &frame_ms in &[10_u32, 20_u32] {
-                    let fixed_bytes = if frame_ms == 10 { 80 } else { 120 };
+                    let fixed_bytes = if frame_ms == 10 { 80 } else { 128 };
                     let per_ch = (rate as usize * frame_ms as usize) / 1000;
                     let total = per_ch * channels as usize;
                     unsafe {
@@ -1408,6 +1877,207 @@ mod tests {
 
         unsafe {
             Java_com_diamtek_audio_DiamAudio_nativeDestroy(env, ptr::null_mut(), handle);
+        }
+    }
+
+    #[test]
+    fn ffi_jitter_fec_plc_and_device_routing() {
+        unsafe {
+            let mut tx: *mut DiamPipeline = ptr::null_mut();
+            let mut rx: *mut DiamPipeline = ptr::null_mut();
+            assert_eq!(
+                diam_pipeline_create(
+                    DIAM_AUDIO_ABI_VERSION,
+                    48_000,
+                    1,
+                    10,
+                    48_000,
+                    80,
+                    1,
+                    &mut tx
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(
+                diam_pipeline_create(
+                    DIAM_AUDIO_ABI_VERSION,
+                    48_000,
+                    1,
+                    10,
+                    48_000,
+                    80,
+                    1,
+                    &mut rx
+                ),
+                DiamStatus::DIAM_OK
+            );
+
+            assert_eq!(
+                diam_pipeline_set_audio_route_device_ids(rx, 17, 42),
+                DiamStatus::DIAM_OK
+            );
+            let mut cap_id = 0_i32;
+            let mut ren_id = 0_i32;
+            assert_eq!(
+                diam_pipeline_get_audio_route_device_ids(rx, &mut cap_id, &mut ren_id),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!((cap_id, ren_id), (17, 42));
+
+            // Produce 4 packets (seqs 0, 1, 2, 3), drop seq 1 so FEC from seq 2 triggers.
+            let mut pkts = [[0_u8; 80]; 4];
+            let mut near = [0.0_f32; 480];
+            for (seq, pkt_slot) in pkts.iter_mut().enumerate() {
+                for (i, slot) in near.iter_mut().enumerate() {
+                    let t = ((seq * 480 + i) as f32) / 48_000.0;
+                    *slot = 0.25_f32 * (2.0 * core::f32::consts::PI * 520.0 * t).sin();
+                }
+                let mut written = 0_usize;
+                assert_eq!(
+                    diam_pipeline_process_encode(
+                        tx,
+                        near.as_mut_ptr(),
+                        ptr::null(),
+                        480,
+                        pkt_slot.as_mut_ptr(),
+                        80,
+                        &mut written,
+                    ),
+                    DiamStatus::DIAM_OK
+                );
+                assert_eq!(written, 80);
+            }
+
+            let mut out_pcm = [0.0_f32; 480];
+            let mut samples = 0_usize;
+            let mut outcome = 99_u32;
+            let mut accepted = 0_u8;
+
+            // Push seq 0 -> buffering (watermark = 2 frames = 20 ms)
+            assert_eq!(
+                diam_pipeline_push_jitter_packet(
+                    rx,
+                    0,
+                    0,
+                    10_000,
+                    pkts[0].as_ptr(),
+                    80,
+                    &mut accepted
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(accepted, 1);
+            assert_eq!(
+                diam_pipeline_pop_jitter_frame(
+                    rx,
+                    out_pcm.as_mut_ptr(),
+                    480,
+                    &mut samples,
+                    &mut outcome
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(outcome, DiamJitterOutcome::DIAM_JITTER_BUFFERING as u32);
+            assert_eq!(samples, 0);
+
+            // Drop seq 1; push seq 2 and 3
+            assert_eq!(
+                diam_pipeline_push_jitter_packet(
+                    rx,
+                    2,
+                    960,
+                    30_000,
+                    pkts[2].as_ptr(),
+                    80,
+                    &mut accepted
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(accepted, 1);
+            assert_eq!(
+                diam_pipeline_push_jitter_packet(
+                    rx,
+                    3,
+                    1440,
+                    40_000,
+                    pkts[3].as_ptr(),
+                    80,
+                    &mut accepted
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(accepted, 1);
+
+            // Pop seq 0 (Decoded)
+            assert_eq!(
+                diam_pipeline_pop_jitter_frame(
+                    rx,
+                    out_pcm.as_mut_ptr(),
+                    480,
+                    &mut samples,
+                    &mut outcome
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(outcome, DiamJitterOutcome::DIAM_JITTER_DECODED as u32);
+            assert_eq!(samples, 480);
+
+            // Pop seq 1 missing -> LBRR FEC from seq 2
+            assert_eq!(
+                diam_pipeline_pop_jitter_frame(
+                    rx,
+                    out_pcm.as_mut_ptr(),
+                    480,
+                    &mut samples,
+                    &mut outcome
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(outcome, DiamJitterOutcome::DIAM_JITTER_FEC as u32);
+            assert_eq!(samples, 480);
+
+            // Pop seq 2 cleanly after FEC inspection left it intact
+            assert_eq!(
+                diam_pipeline_pop_jitter_frame(
+                    rx,
+                    out_pcm.as_mut_ptr(),
+                    480,
+                    &mut samples,
+                    &mut outcome
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(outcome, DiamJitterOutcome::DIAM_JITTER_DECODED as u32);
+            assert_eq!(samples, 480);
+
+            // Pop seq 3 cleanly, then gap triggers PLC
+            assert_eq!(
+                diam_pipeline_pop_jitter_frame(
+                    rx,
+                    out_pcm.as_mut_ptr(),
+                    480,
+                    &mut samples,
+                    &mut outcome
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(outcome, DiamJitterOutcome::DIAM_JITTER_DECODED as u32);
+
+            assert_eq!(
+                diam_pipeline_pop_jitter_frame(
+                    rx,
+                    out_pcm.as_mut_ptr(),
+                    480,
+                    &mut samples,
+                    &mut outcome
+                ),
+                DiamStatus::DIAM_OK
+            );
+            assert_eq!(outcome, DiamJitterOutcome::DIAM_JITTER_PLC as u32);
+            assert_eq!(samples, 480);
+
+            diam_pipeline_destroy(tx);
+            diam_pipeline_destroy(rx);
         }
     }
 }
