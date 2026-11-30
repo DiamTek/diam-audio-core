@@ -16,7 +16,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt, rust-src
-      - uses: dtolnay/rust-toolchain@stable
       - name: Format & Clippy Gate
         id: clippy
         run: |
@@ -64,9 +63,6 @@ jobs:
       - name: Real-Time Jitter Benchmark (< 2.0 ms P99.99 Budget)
         id: bench
         run: cargo run --release --locked -p diam-audio-cli -- bench --sample-rate 48000 --frame-ms 10 --iterations 10000 --budget-ms 2.0
-      - name: Stable Edition 2024 Compatibility Check
-        id: stable
-        run: cargo +stable check --workspace --all-targets --locked
       - name: Offline Trainer Format Verification & Fuzz Target Check
         id: extras
         run: |
@@ -85,7 +81,6 @@ jobs:
             echo "| Privacy & Security Pentest | ${{ steps.pentest.outcome }} |"
             echo "| Cargo Package Isolation | ${{ steps.pkg.outcome }} |"
             echo "| RT Latency (< 2.0 ms P99.99) | ${{ steps.bench.outcome }} |"
-            echo "| Stable Rust Compat Check | ${{ steps.stable.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   windows:

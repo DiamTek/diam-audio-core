@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Version = "0.1.0",
-    [string]$ScoopBucketPath = "C:\Users\Alexéy Shishkin\Documents\Kingston\Personal Projects\Programming\Projects\scoop-bucket\bucket\diam-audio.json",
+    [string]$ScoopBucketPath = "",
     [switch]$SkipBuild
 )
 
@@ -259,29 +259,29 @@ try {
     Write-Utf8NoBomNoTrailingNewline -Path $repoScoopPath -Content $scoopManifest
     Write-Host "==> Updated $repoScoopPath"
 
-    $scoopDir = Split-Path -Parent $ScoopBucketPath
-    if (Test-Path $scoopDir) {
-        Write-Utf8NoBomNoTrailingNewline -Path $ScoopBucketPath -Content $scoopManifest
-        Write-Host "==> Synced Scoop manifest to $ScoopBucketPath"
-    } else {
-        Write-Warning "Local scoop-bucket directory not found at $scoopDir; skipped syncing external manifest."
+    if ([string]::IsNullOrWhiteSpace($ScoopBucketPath)) {
+        # Check relative sibling workspace or default path if present
+        $siblingCandidate = Join-Path $RepoRoot "..\scoop-bucket\bucket\diam-audio.json"
+        if (Test-Path (Split-Path -Parent $siblingCandidate)) {
+            $ScoopBucketPath = (Resolve-Path $siblingCandidate -ErrorAction SilentlyContinue).Path
+            if (-not $ScoopBucketPath) {
+                $ScoopBucketPath = [System.IO.Path]::GetFullPath($siblingCandidate)
+            }
+        }
     }
 
-    $scoopRepoRoot = Split-Path -Parent $scoopDir
+    if (-not [string]::IsNullOrWhiteSpace($ScoopBucketPath)) {
+        $scoopDir = Split-Path -Parent $ScoopBucketPath
+        if (Test-Path $scoopDir) {
+            Write-Utf8NoBomNoTrailingNewline -Path $ScoopBucketPath -Content $scoopManifest
+            Write-Host "==> Synced Scoop manifest to $ScoopBucketPath"
+        }
+    }
+
     Write-Host ""
-    Write-Host "=== Manual Git Publish Commands (review before executing) ==="
-    Write-Host "# 1. DiamTek/diam-audio-core:"
-    Write-Host "cd `"$RepoRoot`""
-    Write-Host "git add scoop/diam-audio.json"
-    Write-Host "git commit -m `"chore(release): prepare v$Version release manifest and packaging`""
-    Write-Host "git push origin main"
-    Write-Host "gh release create v$Version `"dist/$zipName`" --title `"v$Version`" --notes `"DiamTek Audio Core v$Version`""
-    Write-Host ""
-    Write-Host "# 2. DiamTek/scoop-bucket:"
-    Write-Host "cd `"$scoopRepoRoot`""
-    Write-Host "git add bucket/diam-audio.json"
-    Write-Host "git commit -m `"diam-audio: add version $Version`""
-    Write-Host "git push origin main"
+    Write-Host "=== Release Bundle Ready ==="
+    Write-Host "Archive: dist/$zipName"
+    Write-Host "SHA256:  $sha256"
 } finally {
     Pop-Location
 }
