@@ -14,7 +14,6 @@ edition = "2024"
 rust-version = "1.102"
 license = "LGPL-3.0"
 repository = "https://github.com/DiamTek/diam-audio-core"
-homepage = "https://github.com/DiamTek/diam-audio-core"
 authors = ["Alexéy Shishkin <DiamTek>"]
 description = "Zero-dependency, memory-safe real-time voice DSP & constant-size Opus engine in pure Rust"
 

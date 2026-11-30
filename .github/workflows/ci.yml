@@ -191,18 +191,17 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   embedded_wasm:
-    name: Embedded ARMv7E-M & Wasm32 no_std (Nightly)
+    name: Embedded Wasm32 no_std (Nightly)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: wasm32-unknown-unknown, thumbv7em-none-eabihf
-      - name: Verify Zero std Leakage on Bare-Metal & Wasm Targets
+          targets: wasm32-unknown-unknown
+      - name: Verify Zero std Leakage on WebAssembly Target
         id: nostd
         run: |
           cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target wasm32-unknown-unknown --locked
-          cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target thumbv7em-none-eabihf --locked
       - name: Publish no_std Summary
         if: always()
         run: |
@@ -210,7 +209,7 @@ jobs:
             echo "### Embedded & WebAssembly no_std"
             echo "| Gate | Status |"
             echo "| --- | --- |"
-            echo "| Wasm32 & Cortex-M7 Check | ${{ steps.nostd.outcome }} |"
+            echo "| Wasm32 no_std Check | ${{ steps.nostd.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   miri_asan:

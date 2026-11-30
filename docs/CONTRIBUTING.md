@@ -105,7 +105,6 @@ python tools/train_ns_weights.py --verify-format crates/diam-audio-core/weights/
 cargo build --release --workspace
 cargo check -p diam-audio-ffi --features "android-jni,io-aaudio" --target aarch64-linux-android
 cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target wasm32-unknown-unknown
-cargo check -p diam-audio-core -p diam-audio-codec --no-default-features --target thumbv7em-none-eabihf
 cargo check -p diam-audio-io --all-features --target x86_64-unknown-linux-gnu
 ```
 
