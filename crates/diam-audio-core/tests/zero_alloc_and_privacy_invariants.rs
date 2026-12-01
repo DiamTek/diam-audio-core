@@ -196,11 +196,11 @@ fn near_end_pcm_volatile_zeroized_after_encode() {
         assert_ne!(s.to_bits(), 0);
     }
 
-    let mut pkt = [0_u8; 80];
+    let mut pkt = [0_u8; 120];
     let written = pipeline
         .process_encode(&mut near_pcm, None, &mut pkt)
         .expect("encode ok");
-    assert_eq!(written, 80);
+    assert_eq!(written, cfg.fixed_packet_bytes as usize);
 
     // Every single byte of near_end_pcm must be 0x00 (including -0.0 checks)
     let raw_bytes: &[u8] = bytemuck::cast_slice(&near_pcm);

@@ -1068,15 +1068,18 @@ impl CeltEncoder {
             }
         }
 
-        // Determine LBRR reservation inside target_bytes
+        // Determine LBRR reservation inside target_bytes (capped at <= 25% of frame payload).
         let min_for_lbrr = if self.channels == 2 { 36usize } else { 24usize };
         let lbrr_bytes = if self.fec_enabled && self.has_prev_lbrr && target_bytes >= min_for_lbrr {
-            if target_bytes >= 80 {
+            let max_lbrr = (target_bytes / 4).min(16);
+            if max_lbrr >= 16 {
                 16usize
-            } else if target_bytes >= 40 {
+            } else if max_lbrr >= 12 {
                 12usize
-            } else {
+            } else if max_lbrr >= 8 {
                 8usize
+            } else {
+                0usize
             }
         } else {
             0usize
@@ -1429,11 +1432,15 @@ impl CeltDecoder {
                 } else {
                     self.coarse_q[ch][b] as f32
                 };
-                let eb = if self.coarse_q[ch][b] <= -22 {
+                let mut eb = if self.coarse_q[ch][b] <= -22 {
                     0.0_f32
                 } else {
                     libm::exp2f(log2_e)
                 };
+                let prev_eb = self.last_band_energy[ch][b];
+                if prev_eb > 0.0_f32 && eb > 0.0_f32 {
+                    eb = 0.75_f32 * eb + 0.25_f32 * prev_eb;
+                }
                 self.band_energy[ch][b] = eb;
             }
 
@@ -1452,6 +1459,30 @@ impl CeltDecoder {
                     bits,
                     &mut self.pvq_scratch,
                 );
+                // RFC 6716 Section 4.3.5 anti-collapse & spectral noise fill for sparse upper bands (K <= 2).
+                if b >= 12 && width >= 4 {
+                    let non_zero = band_out[..width]
+                        .iter()
+                        .filter(|&&v| v.abs() > 1.0e-6_f32)
+                        .count();
+                    if non_zero <= 2 {
+                        let fold_base = s.saturating_sub(width);
+                        for (i, dst) in band_out[..width].iter_mut().enumerate() {
+                            self.plc_rng = self
+                                .plc_rng
+                                .wrapping_mul(1_664_525_u32)
+                                .wrapping_add(1_013_904_223_u32);
+                            let noise = ((self.plc_rng >> 16) as f32) / 32_768.0_f32 - 1.0_f32;
+                            let folded = if s > 0 {
+                                self.mdct_bins[ch][fold_base + (i % width)]
+                            } else {
+                                0.0_f32
+                            };
+                            *dst = 0.35_f32 * *dst + 0.45_f32 * noise + 0.20_f32 * folded;
+                        }
+                        let _ = normalize_unit_l2(&mut band_out[..width]);
+                    }
+                }
                 let eb = self.band_energy[ch][b];
                 self.last_shape[ch][s..e].copy_from_slice(&band_out[..width]);
                 for (dst, &u) in self.mdct_bins[ch][s..e]

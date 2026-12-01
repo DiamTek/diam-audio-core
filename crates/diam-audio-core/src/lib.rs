@@ -120,7 +120,7 @@ impl Default for PipelineConfig {
             channels: 1,
             frame_ms: 10,
             bitrate_bps: 48_000,
-            fixed_packet_bytes: 80,
+            fixed_packet_bytes: Self::default_fixed_packet_bytes(48_000, 10, true),
             privacy_strict: true,
             bypass_vocal_eq: false,
         }
@@ -128,6 +128,20 @@ impl Default for PipelineConfig {
 }
 
 impl PipelineConfig {
+    /// Computes the recommended fixed CBR packet size in bytes, ensuring >= 64 kbps
+    /// primary audio capacity (>= 120 B at 48 kHz / 10 ms) when `fec` is enabled.
+    #[inline]
+    pub const fn default_fixed_packet_bytes(bitrate_bps: u32, frame_ms: u32, fec: bool) -> u32 {
+        let min_bytes = (bitrate_bps * frame_ms / 8_000) + 4;
+        if fec && frame_ms == 10 && min_bytes < 120 {
+            120
+        } else if fec && frame_ms == 20 && min_bytes < 240 {
+            240
+        } else {
+            min_bytes
+        }
+    }
+
     /// Returns a copy with `bypass_vocal_eq` configured.
     #[inline]
     pub const fn with_bypass_vocal_eq(mut self, bypass: bool) -> Self {

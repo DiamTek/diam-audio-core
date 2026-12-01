@@ -906,3 +906,68 @@ fn section_2_1_5_inband_fec_lbrr_and_constant_size_conformance() {
         }
     }
 }
+
+#[test]
+fn upper_band_spectral_crest_has_no_musical_birdies() {
+    let cfg = OpusConfig::for_pipeline(1, 10, 64_000, 120, true).expect("OpusConfig");
+    let mut enc = Encoder::new(cfg).expect("Encoder::new");
+    let mut dec = Decoder::new(cfg).expect("Decoder::new");
+
+    let n = cfg.frame_samples(); // 480 samples @ 48 kHz (100 Hz / bin)
+    let mut pcm = vec![0.0_f32; n];
+    let mut out = vec![0.0_f32; n];
+    let mut pkt = vec![0_u8; cfg.fixed_packet_bytes];
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    let mut max_crest_db = 0.0_f64;
+    for frame_idx in 0..30 {
+        for (i, slot) in pcm.iter_mut().enumerate() {
+            let t = ((frame_idx * n + i) as f32) / 48_000.0_f32;
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let noise = ((rng_state >> 33) as f32) / 2_147_483_648.0_f32 - 1.0_f32;
+            let speech = 0.22_f32 * libm::sinf(2.0 * core::f32::consts::PI * 220.0 * t)
+                + 0.14_f32 * libm::sinf(2.0 * core::f32::consts::PI * 660.0 * t)
+                + 0.08_f32 * libm::sinf(2.0 * core::f32::consts::PI * 1_850.0 * t);
+            *slot = speech + 0.06_f32 * noise;
+        }
+        let len = enc.encode(&pcm, &mut pkt).expect("encode");
+        assert_eq!(len, cfg.fixed_packet_bytes);
+        let written = dec.decode(Some(&pkt), &mut out).expect("decode");
+        assert_eq!(written, n);
+
+        if frame_idx >= 5 {
+            // Measure 4-16 kHz (bins 40..=160 at 100 Hz/bin) spectral crest: max / mean power.
+            let mut max_bin = 0.0_f64;
+            let mut sum_bin = 0.0_f64;
+            let mut count = 0usize;
+            for k in 40..=160 {
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                let w = 2.0 * core::f64::consts::PI * (k as f64) / (n as f64);
+                for (i, &s) in out.iter().enumerate() {
+                    let ang = w * (i as f64);
+                    re += (s as f64) * ang.cos();
+                    im -= (s as f64) * ang.sin();
+                }
+                let p = re * re + im * im;
+                if p > max_bin {
+                    max_bin = p;
+                }
+                sum_bin += p;
+                count += 1;
+            }
+            let mean_bin = (sum_bin / (count as f64)).max(1.0e-18);
+            let crest_db = 10.0 * libm::log10((max_bin + 1.0e-18) / mean_bin);
+            if crest_db > max_crest_db {
+                max_crest_db = crest_db;
+            }
+        }
+    }
+
+    assert!(
+        max_crest_db < 12.0,
+        "upper-band (4-16 kHz) spectral crest {max_crest_db:.2} dB >= 12.0 dB indicates musical birdies"
+    );
+}

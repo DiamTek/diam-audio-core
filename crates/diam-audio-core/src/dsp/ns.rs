@@ -921,14 +921,23 @@ impl NoiseSuppressor {
         // 6. Run quantized INT8 GRU(64 -> 64) + Linear(64 -> 32) + Sigmoid.
         self.run_gru();
 
-        // 7. Combine spectral and neural band gains into `last_band_gains`.
+        // 7. Combine spectral and neural band gains into `last_band_gains` with
+        // temporal attack/release smoothing (attack = 8 ms, release = 45 ms @ 10 ms frame).
+        const ALPHA_ATTACK: f32 = 0.2865048_f32; // exp(-10 / 8)
+        const ALPHA_RELEASE: f32 = 0.8007374_f32; // exp(-10 / 45)
         for b in 0..NUM_BANDS {
             let hybrid = if is_silence {
                 MIN_GAIN
             } else {
                 libm::sqrtf(spec_band_gains[b] * self.gru_gains[b]).clamp(band_floor, 1.0)
             };
-            self.last_band_gains[b] = hybrid;
+            let prev = self.last_band_gains[b];
+            let alpha = if hybrid > prev {
+                ALPHA_ATTACK
+            } else {
+                ALPHA_RELEASE
+            };
+            self.last_band_gains[b] = (alpha * prev + (1.0 - alpha) * hybrid).clamp(MIN_GAIN, 1.0);
         }
 
         // 8. Interpolate 32 Bark band gains to 513 FFT bins and refine with bin-level

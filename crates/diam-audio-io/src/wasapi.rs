@@ -673,10 +673,32 @@ mod platform {
         let mut audio_client = activate_raw_audio_client(&device)?;
 
         let wfx_ext = build_pcm_float_format(config);
-        let wfx_ptr = (&wfx_ext as *const WAVEFORMATEXTENSIBLE) as *const WAVEFORMATEX;
+        let fallback_wfx_ptr = (&wfx_ext as *const WAVEFORMATEXTENSIBLE) as *const WAVEFORMATEX;
+
+        let mut mix_wfx: *mut WAVEFORMATEX = null_mut();
+        if !config.exclusive_mode {
+            // SAFETY: `audio_client` is a valid `IAudioClient3`; `mix_wfx` is freed via `CoTaskMemFree`.
+            let mix_hr = unsafe {
+                let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
+                (vtbl.get_mix_format)(audio_client.as_ptr(), &mut mix_wfx)
+            };
+            if mix_hr < 0 {
+                mix_wfx = null_mut();
+            }
+        }
+        let shared_wfx_ptr: *const WAVEFORMATEX = if !mix_wfx.is_null() {
+            mix_wfx as *const WAVEFORMATEX
+        } else {
+            fallback_wfx_ptr
+        };
 
         let mut actual_burst = config.frames_per_burst;
-        let mut actual_rate = config.sample_rate;
+        let mut actual_rate = if !mix_wfx.is_null() {
+            // SAFETY: `mix_wfx` is non-null and initialized by `GetMixFormat`.
+            unsafe { (*mix_wfx).nSamplesPerSec }
+        } else {
+            config.sample_rate
+        };
         let mut initialized = false;
 
         if config.exclusive_mode {
@@ -702,7 +724,7 @@ mod platform {
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     exclusive_hns,
                     exclusive_hns,
-                    wfx_ptr,
+                    fallback_wfx_ptr,
                     null(),
                 )
             };
@@ -727,7 +749,7 @@ mod platform {
                             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                             aligned_hns,
                             aligned_hns,
-                            wfx_ptr,
+                            fallback_wfx_ptr,
                             null(),
                         )
                     };
@@ -745,12 +767,12 @@ mod platform {
             let mut min_period = 0u32;
             let mut max_period = 0u32;
 
-            // SAFETY: `audio_client` and `wfx_ptr` are valid.
+            // SAFETY: `audio_client` and `shared_wfx_ptr` are valid.
             let period_hr = unsafe {
                 let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
                 (vtbl.get_shared_mode_engine_period)(
                     audio_client.as_ptr(),
-                    wfx_ptr,
+                    shared_wfx_ptr,
                     &mut default_period,
                     &mut fundamental_period,
                     &mut min_period,
@@ -772,7 +794,7 @@ mod platform {
                         audio_client.as_ptr(),
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                         chosen_period,
-                        wfx_ptr,
+                        shared_wfx_ptr,
                         null(),
                     )
                 };
@@ -808,14 +830,14 @@ mod platform {
         }
 
         if !initialized {
-            // Fallback to shared event-driven mode with high-quality WASAPI SRC if
-            // hardware engine format differs from requested sample rate/channels.
+            // Fallback to shared event-driven mode using the device's mix format
+            // (or WAVEFORMATEXTENSIBLE IEEE-float fallback) with AUTOCONVERTPCM.
             let hns_duration =
-                ((config.frames_per_burst as i64) * 10_000_000) / (config.sample_rate as i64);
+                ((config.frames_per_burst as i64) * 10_000_000) / (actual_rate.max(1) as i64);
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            // SAFETY: `audio_client` and `wfx_ptr` are valid.
+            // SAFETY: `audio_client` and `shared_wfx_ptr` are valid.
             let init_hr = unsafe {
                 let vtbl = com_vtbl::<IAudioClient3Vtbl>(audio_client.as_ptr());
                 (vtbl.initialize)(
@@ -824,13 +846,22 @@ mod platform {
                     flags,
                     hns_duration,
                     0,
-                    wfx_ptr,
+                    shared_wfx_ptr,
                     null(),
                 )
             };
             if init_hr < 0 {
+                if !mix_wfx.is_null() {
+                    // SAFETY: `mix_wfx` was allocated by `GetMixFormat`.
+                    unsafe { CoTaskMemFree(mix_wfx as *const c_void) };
+                }
                 return Err(IoError::StreamInitFailed(init_hr));
             }
+        }
+
+        if !mix_wfx.is_null() {
+            // SAFETY: `mix_wfx` was allocated by `GetMixFormat`.
+            unsafe { CoTaskMemFree(mix_wfx as *const c_void) };
         }
 
         let mut buffer_frames = 0u32;
