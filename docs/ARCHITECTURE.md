@@ -104,9 +104,9 @@ DSP executes internally at `48,000 Hz` in `10 ms` (`480`-sample) quanta (`20 ms`
 
 ### Stage 4: Broadcast Dynamics, Tightened VAD-AGC & Lookahead Limiter (`dsp/agc.rs`)
 
-* **Split-Band De-Esser (`DeEsser`):** `6.5 kHz` (`Q = 2.0`) `f64` DF2T bandpass sidechain, `1.5 ms` attack, `25 ms` release, up to `-6.0 dB` sibilance attenuation (bypassed when `bypass_vocal_eq == true`).
-* **3.5:1 Soft-Knee Vocal Compressor (`VocalCompressor`):** `-20.0 dBFS` threshold, `6.0 dB` knee width, `10 ms` attack, `60 ms` release, `+3.5 dB` makeup gain (bypassed when `bypass_vocal_eq == true`).
-* **Tightened VAD-AGC (`VoiceAgc`):** Tracks `-18.0 dBFS` target RMS bounded within `[-12.0 dB, +9.0 dB]` (`AGC_MAX_GAIN = 2.818383`), gated by `mean(band_gains) > 0.35` and `frame_rms > -42.0 dBFS` (`0.007943282`) with a `150 ms` (`7200`-sample) hangover timer before smooth release toward unity so room noise is never pumped during silent pauses.
+* **Split-Band De-Esser (`DeEsser`):** `7.2 kHz` (`Q = 3.2`) `f64` DF2T bandpass sidechain, `1.5 ms` attack, `25 ms` release, `-18.0 dBFS` threshold, up to `-4.5 dB` sibilance attenuation (bypassed when `bypass_vocal_eq == true`).
+* **3.5:1 Soft-Knee Vocal Compressor (`VocalCompressor`):** `-18.0 dBFS` threshold, `6.0 dB` knee width, `10 ms` attack, `60 ms` release, `+1.0 dB` makeup gain (bypassed when `bypass_vocal_eq == true`).
+* **Tightened VAD-AGC (`VoiceAgc`):** Tracks `-18.0 dBFS` target RMS bounded within `[-12.0 dB, +6.0 dB]` (`AGC_MAX_GAIN = 1.9952623`), gated by `mean(band_gains) > 0.35` and `frame_rms > -42.0 dBFS` (`0.007943282`) with a `150 ms` (`7200`-sample) hangover timer before smooth release toward unity so room noise is never pumped during silent pauses.
 * **Lookahead Brickwall Limiter (`LookaheadLimiter`):** `96`-sample (`2.0 ms`) delay line clamping peaks strictly `<= -1.0 dBFS` (`0.89125`).
 
 ### Stage 5: SIMD Polyphase Resampler (`dsp/resampler.rs`)

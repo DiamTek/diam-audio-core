@@ -21,7 +21,7 @@ Built as a `#![no_std]` + `alloc` pure-Rust DSP and Opus Fullband engine with ze
   - 5-band `f64` DF2T vocal conditioning EQ (80 Hz Butterworth HPF, 140 Hz warmth low-shelf, 320 Hz boxiness cut, 4.5 kHz presence peak, 10 kHz air high-shelf; toggleable via `PipelineConfig::bypass_vocal_eq`).
   - 16-partition (`160 ms` tail) PBFDAF Acoustic Echo Canceller with coherence double-talk detector (`> 25 dB` ERLE, `> 0.92` double-talk correlation) + Wiener residual echo suppressor.
   - 32-band Bark spectral minimum-statistics + Ephraim-Malah MMSE-LSA + quantized INT8 `GRU(64 -> 64) -> Linear(64 -> 32)` neural noise suppressor (`crates/diam-audio-core/weights/diam_ns_gru_int8.bin`, `29,972` bytes).
-  - Split-band 6.5 kHz de-esser, 3.5:1 soft-knee vocal compressor, VAD-gated RMS AGC (`+9.0 dB` ceiling, `-42.0 dBFS` threshold, `150 ms` hangover timer), and 2 ms lookahead brickwall limiter (`-1.0 dBFS` ceiling).
+  - Split-band 7.2 kHz (`Q = 3.2`) de-esser (`-18 dBFS` threshold, `-4.5 dB` max), 3.5:1 soft-knee vocal compressor (`-18 dBFS` threshold, `+1.0 dB` makeup), VAD-gated RMS AGC (`+6.0 dB` ceiling, `-42.0 dBFS` threshold, `150 ms` hangover timer), and 2 ms lookahead brickwall limiter (`-1.0 dBFS` ceiling).
   - 256-phase, 64-tap Kaiser polyphase resampler (`8 / 16 / 24 / 32 / 44.1 / 48 kHz`) with `±500 ppm` PI clock-drift compensation.
 - **Pure-Rust Opus Fullband + In-Band LBRR FEC + QUIC Jitter Buffer:**
   - RFC 6716 / RFC 8251 CELT & Hybrid (`10 ms` / `20 ms`, mono / stereo), transient short-block MDCT switching, strict bit-budget enforcement (`fixed_packet_bytes >= (bitrate_bps * frame_ms / 8000) + 4`), RFC 6716 Section 2.1.5 in-band LBRR FEC (`Decoder::decode_fec`), and 16-slot adaptive (`20–80 ms`) arena `JitterBuffer`.
