@@ -1438,7 +1438,7 @@ impl CeltDecoder {
                     libm::exp2f(log2_e)
                 };
                 let prev_eb = self.last_band_energy[ch][b];
-                if prev_eb > 0.0_f32 && eb > 0.0_f32 {
+                if prev_eb > 0.0_f32 && eb > 0.0_f32 && eb < prev_eb {
                     eb = 0.75_f32 * eb + 0.25_f32 * prev_eb;
                 }
                 self.band_energy[ch][b] = eb;

@@ -10,7 +10,7 @@ pub const AGC_TARGET_RMS: f32 = 0.125_892_54;
 pub const AGC_MIN_GAIN: f32 = 0.251_188_64;
 
 /// Maximum AGC linear gain: `+9.0 dB` (`10^(+9/20)`).
-pub const AGC_MAX_GAIN: f32 = 2.818_383;
+pub const AGC_MAX_GAIN: f32 = 1.995_262_3;
 
 /// VAD gate minimum mean Stage 3 band gain threshold.
 pub const VAD_BAND_GAIN_THRESHOLD: f32 = 0.35;
@@ -30,10 +30,10 @@ pub const AGC_ALPHA_ATTACK: f32 = 0.004_158_006_6;
 pub const AGC_ALPHA_RELEASE: f32 = 0.000_173_596;
 
 /// De-esser sidechain center frequency (Hz).
-pub const DEESS_CENTER_HZ: f64 = 6_500.0;
+pub const DEESS_CENTER_HZ: f64 = 7_200.0;
 
 /// De-esser sidechain bandpass Q factor.
-pub const DEESS_Q: f64 = 2.0;
+pub const DEESS_Q: f64 = 3.2;
 
 /// De-esser envelope attack (`1.5 ms` @ `48 kHz`): `1 - exp(-1 / (0.0015 * 48000))`.
 pub const DEESS_ALPHA_ATTACK: f32 = 0.013_792_76;
@@ -41,14 +41,14 @@ pub const DEESS_ALPHA_ATTACK: f32 = 0.013_792_76;
 /// De-esser envelope release (`25.0 ms` @ `48 kHz`): `1 - exp(-1 / (0.025 * 48000))`.
 pub const DEESS_ALPHA_RELEASE: f32 = 0.000_832_986;
 
-/// De-esser maximum attenuation (`-6.0 dB` = `10^(-6/20)`).
-pub const DEESS_MIN_GAIN: f32 = 0.501_187_2;
+/// De-esser maximum attenuation (`-4.5 dB` = `10^(-4.5/20)`).
+pub const DEESS_MIN_GAIN: f32 = 0.595_662_1;
 
 /// De-esser sidechain detection threshold (`-24.0 dBFS` = `10^(-24/20)`).
-pub const DEESS_THRESHOLD: f32 = 0.063_095_73;
+pub const DEESS_THRESHOLD: f32 = 0.125_892_54;
 
 /// Vocal compressor threshold (dBFS).
-pub const COMP_THRESHOLD_DB: f32 = -20.0;
+pub const COMP_THRESHOLD_DB: f32 = -18.0;
 
 /// Vocal compressor soft-knee width (dB).
 pub const COMP_KNEE_DB: f32 = 6.0;
@@ -56,8 +56,8 @@ pub const COMP_KNEE_DB: f32 = 6.0;
 /// Vocal compressor ratio (`3.5:1`).
 pub const COMP_RATIO: f32 = 3.5;
 
-/// Vocal compressor makeup gain (`+3.5 dB`).
-pub const COMP_MAKEUP_DB: f32 = 3.5;
+/// Vocal compressor makeup gain (`+1.0 dB`).
+pub const COMP_MAKEUP_DB: f32 = 1.0;
 
 /// Vocal compressor attack (`10.0 ms` @ `48 kHz`): `1 - exp(-1 / (0.010 * 48000))`.
 pub const COMP_ALPHA_ATTACK: f32 = 0.002_081_167;

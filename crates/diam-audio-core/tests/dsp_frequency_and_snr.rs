@@ -358,7 +358,7 @@ fn agc_vad_gating_and_brickwall_limiter() {
     );
 
     // 2. VAD gating: silence / low band_gains freezes AGC gain; threshold is -42 dBFS, max gain is +9 dB
-    assert!((AGC_MAX_GAIN - 10.0_f32.powf(9.0 / 20.0)).abs() < 1.0e-5);
+    assert!((AGC_MAX_GAIN - 10.0_f32.powf(6.0 / 20.0)).abs() < 1.0e-5);
     assert!((VAD_RMS_THRESHOLD - 10.0_f32.powf(-42.0 / 20.0)).abs() < 1.0e-6);
 
     let mut agc = VoiceAgc::new();
@@ -501,15 +501,15 @@ fn vocal_conditioning_eq_deesser_and_compressor() {
         );
     }
 
-    // 2. DeEsser: attenuates 6.5 kHz sibilance by up to 6 dB while leaving 1 kHz voice untouched
+    // 2. DeEsser: attenuates 7.2 kHz sibilance by up to 4.5 dB while leaving 1 kHz voice untouched
     let mut deesser = DeEsser::new();
-    let mut sib = generate_sine(6_500.0, NATIVE_RATE, 0.25, 14_400);
+    let mut sib = generate_sine(7_200.0, NATIVE_RATE, 0.35, 14_400);
     deesser.process_in_place(&mut sib);
-    let (sib_rms, _) = measure_thd_n_percent(&sib[9_600..], 6_500.0, NATIVE_RATE, 9_600);
-    let sib_atten_db = -20.0 * (sib_rms / (0.25 / 2.0_f64.sqrt())).log10();
+    let (sib_rms, _) = measure_thd_n_percent(&sib[9_600..], 7_200.0, NATIVE_RATE, 9_600);
+    let sib_atten_db = -20.0 * (sib_rms / (0.35 / 2.0_f64.sqrt())).log10();
     assert!(
-        (4.5..=6.2).contains(&sib_atten_db),
-        "DeEsser 6.5 kHz attenuation {sib_atten_db:.2} dB out of expected [4.5, 6.2] dB"
+        (2.5..=4.7).contains(&sib_atten_db),
+        "DeEsser 7.2 kHz attenuation {sib_atten_db:.2} dB out of expected [2.5, 4.7] dB"
     );
 
     deesser.reset();
@@ -530,8 +530,8 @@ fn vocal_conditioning_eq_deesser_and_compressor() {
     let (out_q_rms, _) = measure_thd_n_percent(&quiet_tone[19_200..], 1_000.0, NATIVE_RATE, 19_200);
     let quiet_gain_db = 20.0 * (out_q_rms / quiet_rms).log10();
     assert!(
-        (quiet_gain_db - 3.5).abs() < 0.2,
-        "Below-knee (-26 dBFS) expected +3.5 dB makeup gain, got {quiet_gain_db:.2} dB"
+        (quiet_gain_db - 1.0).abs() < 0.2,
+        "Below-knee (-26 dBFS) expected +1.0 dB makeup gain, got {quiet_gain_db:.2} dB"
     );
 
     comp.reset();
@@ -540,10 +540,10 @@ fn vocal_conditioning_eq_deesser_and_compressor() {
     comp.process_in_place(&mut loud_tone);
     let (out_l_rms, _) = measure_thd_n_percent(&loud_tone[19_200..], 1_000.0, NATIVE_RATE, 19_200);
     let loud_gain_db = 20.0 * (out_l_rms / loud_rms).log10();
-    // +14 dB above -20 dBFS at 3.5:1 -> -10 dB GR + 3.5 dB makeup = -6.5 dB net gain
+    // +12 dB above -18 dBFS at 3.5:1 -> ~-8.57 dB GR + 1.0 dB makeup = ~-7.57 dB net gain
     assert!(
-        (loud_gain_db - (-6.5)).abs() < 0.35,
-        "Above-knee (-6 dBFS) expected ~-6.5 dB net gain, got {loud_gain_db:.2} dB"
+        (loud_gain_db - (-7.57)).abs() < 0.35,
+        "Above-knee (-6 dBFS) expected ~-7.57 dB net gain, got {loud_gain_db:.2} dB"
     );
 }
 

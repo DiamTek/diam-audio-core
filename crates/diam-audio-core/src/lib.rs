@@ -119,8 +119,8 @@ impl Default for PipelineConfig {
             input_sample_rate: INTERNAL_SAMPLE_RATE,
             channels: 1,
             frame_ms: 10,
-            bitrate_bps: 48_000,
-            fixed_packet_bytes: Self::default_fixed_packet_bytes(48_000, 10, true),
+            bitrate_bps: 64_000,
+            fixed_packet_bytes: Self::default_fixed_packet_bytes(64_000, 10, true),
             privacy_strict: true,
             bypass_vocal_eq: false,
         }

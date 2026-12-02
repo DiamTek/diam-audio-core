@@ -918,22 +918,49 @@ impl NoiseSuppressor {
             self.gru_input[NUM_BANDS + b] = delta;
         }
 
-        // 6. Run quantized INT8 GRU(64 -> 64) + Linear(64 -> 32) + Sigmoid.
-        self.run_gru();
+        // 6. Run quantized INT8 GRU(64 -> 64) + Linear(64 -> 32) + Sigmoid when trained weights
+        // are loaded; bypass (gru_blend = 0.0) on untouched default init weights.
+        let use_gru = !self
+            .weights
+            .b_out
+            .iter()
+            .all(|&b| (b + 3.55_f32).abs() < 1.0e-3_f32);
+        if use_gru {
+            self.run_gru();
+        }
+
+        // Detect active > 5 kHz fricative/air energy (> +4 dB above noise floor during speech).
+        let mut hf_sig = 0.0_f32;
+        let mut hf_noise = 0.0_f32;
+        for k in 107..=341 {
+            hf_sig += self.bin_power[k];
+            hf_noise += self.bin_noise_psd[k];
+        }
+        let speech_active =
+            !is_silence && spec_band_gains.iter().take(20).sum::<f32>() / 20.0_f32 > 0.25_f32;
+        let fricative_air_active =
+            speech_active && hf_sig > 2.511_886_4_f32 * hf_noise.max(PSD_FLOOR);
 
         // 7. Combine spectral and neural band gains into `last_band_gains` with
-        // temporal attack/release smoothing (attack = 8 ms, release = 45 ms @ 10 ms frame).
+        // temporal attack/release smoothing (attack = 8 ms, or 2 ms on >5 kHz fricatives; release = 45 ms).
         const ALPHA_ATTACK: f32 = 0.2865048_f32; // exp(-10 / 8)
+        const ALPHA_FAST_ATTACK: f32 = 0.00673795_f32; // exp(-10 / 2)
         const ALPHA_RELEASE: f32 = 0.8007374_f32; // exp(-10 / 45)
         for b in 0..NUM_BANDS {
             let hybrid = if is_silence {
                 MIN_GAIN
-            } else {
+            } else if use_gru {
                 libm::sqrtf(spec_band_gains[b] * self.gru_gains[b]).clamp(band_floor, 1.0)
+            } else {
+                spec_band_gains[b].clamp(band_floor, 1.0)
             };
             let prev = self.last_band_gains[b];
             let alpha = if hybrid > prev {
-                ALPHA_ATTACK
+                if fricative_air_active && b >= 22 {
+                    ALPHA_FAST_ATTACK
+                } else {
+                    ALPHA_ATTACK
+                }
             } else {
                 ALPHA_RELEASE
             };
@@ -964,10 +991,20 @@ impl NoiseSuppressor {
             let xi_k =
                 (alpha_dd_bin * prev_xi_k + (1.0 - alpha_dd_bin) * excess_k).clamp(1.0e-4, 1.0e6);
 
+            let bin_g_min = if !speech_active {
+                band_floor
+            } else if fricative_air_active && k >= 128 && g_band >= 0.35_f32 {
+                0.40_f32.max(band_floor)
+            } else if (2..=85).contains(&k) && g_band > 0.50_f32 {
+                0.16_f32.max(band_floor)
+            } else {
+                band_floor
+            };
+
             let g_dd_k = if is_silence {
                 MIN_GAIN
             } else {
-                mmse_lsa_gain(xi_k, gamma_k, band_floor)
+                mmse_lsa_gain(xi_k, gamma_k, bin_g_min)
             };
             self.prev_bin_gain[k] = g_dd_k;
             self.prev_bin_gamma[k] = gamma_k;
@@ -981,7 +1018,7 @@ impl NoiseSuppressor {
                     0.0
                 };
                 let combined = (1.0 - w_harm) * (g_band * g_dd_k) + w_harm * g_dd_k;
-                combined.clamp(band_floor, 1.0)
+                combined.clamp(bin_g_min, 1.0)
             };
             self.spec_buf[k].re *= g_final;
             self.spec_buf[k].im *= g_final;

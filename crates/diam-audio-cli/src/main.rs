@@ -80,9 +80,9 @@ enum Commands {
         out: PathBuf,
         #[arg(long, default_value_t = 10)]
         frame_ms: u32,
-        #[arg(long, default_value_t = 48_000)]
+        #[arg(long, default_value_t = 64_000)]
         bitrate: u32,
-        #[arg(long, default_value_t = 80)]
+        #[arg(long, default_value_t = 120)]
         pad_bytes: u32,
         #[arg(long)]
         privacy_strict: bool,
@@ -130,9 +130,9 @@ enum Commands {
         channels: u32,
         #[arg(long, default_value_t = 10)]
         frame_ms: u32,
-        #[arg(long, default_value_t = 48_000)]
+        #[arg(long, default_value_t = 64_000)]
         bitrate: u32,
-        #[arg(long, default_value_t = 80)]
+        #[arg(long, default_value_t = 120)]
         pad_bytes: u32,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         privacy_strict: bool,

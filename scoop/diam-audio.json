@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/DiamTek/diam-audio-core/releases/download/v0.1.0/diam-audio-v0.1.0-windows-x86_64.zip",
-            "hash": "5d433c1cecbd0f5789850a2a94d6b1491e8fc14af30ae76bca1d27060bdfd96a"
+            "hash": "df4a2e08dcc18db2f555c15da26bee8fa0a8918ab17bcc4ed0756af638144e5a"
         }
     },
     "bin": "diam-audio.exe",
