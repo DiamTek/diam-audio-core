@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added 16-slot arena-backed `JitterBuffer` (`crates/diam-audio-core/src/jitter.rs`) with `u32` wraparound handling, duplicate suppression, adaptive `20–80 ms` playout watermarks, automatic LBRR FEC -> PLC recovery, Stage 5 clock-drift feedback, and immediate volatile zeroization.
   - Exposed `diam_pipeline_push_jitter_packet`, `diam_pipeline_pop_jitter_frame`, `diam_pipeline_set_audio_route_device_ids`, and `diam_pipeline_get_audio_route_device_ids` across C11 (`diamaudio.h`), FFI, `android-jni`, `DiamAudioFFM.java`, and `DiamAudio.kt`.
   - Added Android AAudio `capture_device_id` / `render_device_id` routing (`AAudioStreamBuilder_setDeviceId`) and exclusive-mode hardware streams (`AUDCLNT_SHAREMODE_EXCLUSIVE` / `AAUDIO_SHARING_MODE_EXCLUSIVE`), plus comprehensive DMA capture byte scrubbing across WASAPI, AAudio, PipeWire, and ALSA mmap.
+  - Added zero-alloc WASAPI shared-mode `GetMixFormat` channel downmix/upmix (`2ch <-> 1ch`) and 4-point cubic Hermite sample-rate bridging (`16/44.1/96 kHz <-> 48 kHz`).
   - Added `diam-audio live --record-out <path.wav>` and bypassed loopback AEC self-cancellation.
 - **Security & Documentation:**
   - Added FFI live-handle double-destroy / concurrent destroy-race protection and `crates/diam-audio-ffi/tests/security_pentest.rs`.

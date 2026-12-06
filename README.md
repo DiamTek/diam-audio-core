@@ -78,6 +78,22 @@ flowchart LR
 
 ## Quickstart
 
+### Installation
+
+```bash
+# Library (pure-Rust #![no_std] DSP + Opus engine)
+cargo add diam-audio-core
+
+# CLI binary
+cargo install diam-audio-cli
+```
+
+```powershell
+# Windows (Scoop)
+scoop bucket add diamtek https://github.com/DiamTek/scoop-bucket
+scoop install diam-audio
+```
+
 ### Toolchain (`rust-toolchain.toml`)
 
 Workspace crates target Rust `edition = "2024"` (`resolver = "3"`, MSRV `1.102`). Root [`rust-toolchain.toml`](rust-toolchain.toml) defaults to `nightly` with `rustfmt`, `clippy`, `rust-src`, and `miri`, while keeping crate code `#![feature(...)]`-free so downstream stable Edition 2024 consumers compile cleanly.

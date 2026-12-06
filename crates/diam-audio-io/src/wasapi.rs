@@ -72,9 +72,342 @@ pub fn choose_wasapi_exclusive_period_hns(
     requested_hns.max(min_period_hns).max(1)
 }
 
+/// Hardware endpoint format discovered via `IAudioClient::GetMixFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub is_float: bool,
+}
+
+impl HwFormat {
+    /// Returns a concise human-readable label (e.g. `48000 Hz 2ch f32`).
+    pub fn label(&self) -> String {
+        let fmt = if self.is_float {
+            "f32"
+        } else if self.bits_per_sample == 16 {
+            "i16"
+        } else {
+            "pcm"
+        };
+        format!("{} Hz {}ch {}", self.sample_rate, self.channels, fmt)
+    }
+}
+
+/// Zero-allocation 4-point cubic Hermite (Catmull-Rom) interpolator state for up to 2 channels.
+#[derive(Debug, Clone)]
+pub(crate) struct WasapiStreamAdapter {
+    hw_format: HwFormat,
+    cfg_rate: u32,
+    cfg_channels: usize,
+    /// 4-sample history ring `[ch][0..4]` for Catmull-Rom interpolation.
+    hist: [[f32; 4]; 2],
+    phase: f64,
+    primed: bool,
+    /// Inline zero-alloc scratch buffer (max 1024 stereo frames = 2048 samples).
+    scratch: [f32; 2048],
+}
+
+impl WasapiStreamAdapter {
+    pub(crate) fn new(hw_format: HwFormat, cfg_rate: u32, cfg_channels: u16) -> Self {
+        Self {
+            hw_format,
+            cfg_rate: cfg_rate.max(1),
+            cfg_channels: (cfg_channels as usize).clamp(1, 2),
+            hist: [[0.0_f32; 4]; 2],
+            phase: 0.0,
+            primed: false,
+            scratch: [0.0_f32; 2048],
+        }
+    }
+
+    #[inline]
+    fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, mu: f32) -> f32 {
+        let a0 = -0.5_f32 * y0 + 1.5_f32 * y1 - 1.5_f32 * y2 + 0.5_f32 * y3;
+        let a1 = y0 - 2.5_f32 * y1 + 2.0_f32 * y2 - 0.5_f32 * y3;
+        let a2 = -0.5_f32 * y0 + 0.5_f32 * y2;
+        let a3 = y1;
+        ((a0 * mu + a1) * mu + a2) * mu + a3
+    }
+
+    #[inline]
+    fn push_hist(&mut self, frame: [f32; 2]) {
+        for ch in 0..self.cfg_channels {
+            self.hist[ch][0] = self.hist[ch][1];
+            self.hist[ch][1] = self.hist[ch][2];
+            self.hist[ch][2] = self.hist[ch][3];
+            self.hist[ch][3] = frame[ch];
+        }
+    }
+
+    #[inline]
+    fn read_hw_sample(raw: &[u8], idx: usize, bits: u16, is_float: bool) -> f32 {
+        if is_float && bits == 32 {
+            let off = idx * 4;
+            let s = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            if s.is_finite() { s } else { 0.0 }
+        } else if !is_float && bits == 16 {
+            let off = idx * 2;
+            let s = i16::from_le_bytes([raw[off], raw[off + 1]]);
+            (s as f32) / 32768.0_f32
+        } else if !is_float && bits == 32 {
+            let off = idx * 4;
+            let s = i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            (s as f32) / 2_147_483_648.0_f32
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn write_hw_sample(raw: &mut [u8], idx: usize, val: f32, bits: u16, is_float: bool) {
+        let clamped = val.clamp(-1.0_f32, 1.0_f32);
+        if is_float && bits == 32 {
+            let off = idx * 4;
+            let bytes = clamped.to_le_bytes();
+            raw[off..off + 4].copy_from_slice(&bytes);
+        } else if !is_float && bits == 16 {
+            let off = idx * 2;
+            let q = (clamped * 32767.0_f32).round() as i16;
+            raw[off..off + 2].copy_from_slice(&q.to_le_bytes());
+        } else if !is_float && bits == 32 {
+            let off = idx * 4;
+            let q = (clamped as f64 * 2_147_483_647.0_f64).round() as i32;
+            raw[off..off + 4].copy_from_slice(&q.to_le_bytes());
+        }
+    }
+
+    #[inline]
+    fn downmix_frame(&self, raw: &[u8], frame_idx: usize) -> [f32; 2] {
+        let hw_ch = (self.hw_format.channels as usize).max(1);
+        let base = frame_idx * hw_ch;
+        let bits = self.hw_format.bits_per_sample;
+        let is_float = self.hw_format.is_float;
+        if self.cfg_channels == 1 {
+            let mut sum = 0.0_f32;
+            for c in 0..hw_ch {
+                sum += Self::read_hw_sample(raw, base + c, bits, is_float);
+            }
+            [sum / (hw_ch as f32), 0.0]
+        } else if hw_ch == 1 {
+            let m = Self::read_hw_sample(raw, base, bits, is_float);
+            [m, m]
+        } else {
+            let l = Self::read_hw_sample(raw, base, bits, is_float);
+            let r = Self::read_hw_sample(raw, base + 1, bits, is_float);
+            [l, r]
+        }
+    }
+
+    /// Processes raw WASAPI capture DMA bytes into `bridge` (downmixing + resampling if needed)
+    /// and immediately volatile-zeroizes `raw_dma` and internal scratch.
+    pub(crate) fn process_capture_bytes(
+        &mut self,
+        bridge: &mut SpscBridge,
+        raw_dma: &mut [u8],
+        num_frames: usize,
+        is_silent: bool,
+    ) -> usize {
+        if num_frames == 0 {
+            return 0;
+        }
+        let hw_ch = (self.hw_format.channels as usize).max(1);
+        let bytes_per_sample = ((self.hw_format.bits_per_sample as usize) / 8).max(1);
+        let expected_bytes = num_frames
+            .saturating_mul(hw_ch)
+            .saturating_mul(bytes_per_sample);
+        if raw_dma.len() < expected_bytes {
+            return 0;
+        }
+
+        if is_silent {
+            for b in raw_dma[..expected_bytes].iter_mut() {
+                // SAFETY: `b` is a valid mutable byte in `raw_dma`.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+        }
+
+        let mut total_pushed = 0usize;
+        let direct_rate = self.hw_format.sample_rate == self.cfg_rate;
+        let mut out_len = 0usize;
+        let max_out_frames = self.scratch.len() / self.cfg_channels;
+
+        if direct_rate {
+            for f in 0..num_frames {
+                let down = if is_silent {
+                    [0.0_f32; 2]
+                } else {
+                    self.downmix_frame(raw_dma, f)
+                };
+                for ch in 0..self.cfg_channels {
+                    self.scratch[out_len * self.cfg_channels + ch] = down[ch];
+                }
+                out_len += 1;
+                if out_len == max_out_frames {
+                    total_pushed +=
+                        bridge.on_capture_buffer(&mut self.scratch[..out_len * self.cfg_channels]);
+                    out_len = 0;
+                }
+            }
+        } else {
+            let step = (self.hw_format.sample_rate as f64) / (self.cfg_rate as f64);
+            for f in 0..num_frames {
+                let down = if is_silent {
+                    [0.0_f32; 2]
+                } else {
+                    self.downmix_frame(raw_dma, f)
+                };
+                self.push_hist(down);
+                if !self.primed {
+                    self.primed = true;
+                    continue;
+                }
+                while self.phase < 1.0 {
+                    let mu = self.phase as f32;
+                    for ch in 0..self.cfg_channels {
+                        let y = Self::hermite4(
+                            self.hist[ch][0],
+                            self.hist[ch][1],
+                            self.hist[ch][2],
+                            self.hist[ch][3],
+                            mu,
+                        );
+                        self.scratch[out_len * self.cfg_channels + ch] = y;
+                    }
+                    out_len += 1;
+                    if out_len == max_out_frames {
+                        total_pushed += bridge
+                            .on_capture_buffer(&mut self.scratch[..out_len * self.cfg_channels]);
+                        out_len = 0;
+                    }
+                    self.phase += step;
+                }
+                self.phase -= 1.0;
+            }
+        }
+
+        if out_len > 0 {
+            total_pushed +=
+                bridge.on_capture_buffer(&mut self.scratch[..out_len * self.cfg_channels]);
+        }
+
+        // Immediately volatile-zeroize raw DMA buffer before ReleaseBuffer.
+        for b in raw_dma[..expected_bytes].iter_mut() {
+            // SAFETY: `b` is a valid mutable byte in `raw_dma`.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        crate::zeroize_f32_slice(&mut self.scratch);
+        total_pushed
+    }
+
+    /// Populates raw WASAPI render DMA bytes from `bridge` (resampling + upmixing if needed).
+    pub(crate) fn process_render_bytes(
+        &mut self,
+        bridge: &mut SpscBridge,
+        raw_dma: &mut [u8],
+        frames_avail: usize,
+    ) -> usize {
+        if frames_avail == 0 {
+            return 0;
+        }
+        let hw_ch = (self.hw_format.channels as usize).max(1);
+        let bytes_per_sample = ((self.hw_format.bits_per_sample as usize) / 8).max(1);
+        let expected_bytes = frames_avail
+            .saturating_mul(hw_ch)
+            .saturating_mul(bytes_per_sample);
+        if raw_dma.len() < expected_bytes {
+            return 0;
+        }
+
+        let bits = self.hw_format.bits_per_sample;
+        let is_float = self.hw_format.is_float;
+        let mut total_popped = 0usize;
+
+        if self.hw_format.sample_rate == self.cfg_rate {
+            let chunk_frames = frames_avail.min(self.scratch.len() / self.cfg_channels);
+            let mut done = 0usize;
+            while done < frames_avail {
+                let take = (frames_avail - done).min(chunk_frames);
+                let n_samples = take * self.cfg_channels;
+                total_popped += bridge.on_render_buffer(&mut self.scratch[..n_samples]);
+                for f in 0..take {
+                    let out_f = done + f;
+                    let base = out_f * hw_ch;
+                    let l = self.scratch[f * self.cfg_channels];
+                    let r = if self.cfg_channels == 2 {
+                        self.scratch[f * self.cfg_channels + 1]
+                    } else {
+                        l
+                    };
+                    for c in 0..hw_ch {
+                        let v = if c == 0 {
+                            l
+                        } else if c == 1 {
+                            r
+                        } else {
+                            0.0
+                        };
+                        Self::write_hw_sample(raw_dma, base + c, v, bits, is_float);
+                    }
+                }
+                done += take;
+            }
+        } else {
+            let step = (self.cfg_rate as f64) / (self.hw_format.sample_rate as f64);
+            for out_f in 0..frames_avail {
+                while !self.primed || self.phase >= 1.0 {
+                    let mut one = [0.0_f32; 2];
+                    total_popped += bridge.on_render_buffer(&mut one[..self.cfg_channels]);
+                    self.push_hist(one);
+                    if !self.primed {
+                        self.primed = true;
+                    } else {
+                        self.phase -= 1.0;
+                    }
+                }
+                let mu = self.phase as f32;
+                let l = Self::hermite4(
+                    self.hist[0][0],
+                    self.hist[0][1],
+                    self.hist[0][2],
+                    self.hist[0][3],
+                    mu,
+                );
+                let r = if self.cfg_channels == 2 {
+                    Self::hermite4(
+                        self.hist[1][0],
+                        self.hist[1][1],
+                        self.hist[1][2],
+                        self.hist[1][3],
+                        mu,
+                    )
+                } else {
+                    l
+                };
+                let base = out_f * hw_ch;
+                for c in 0..hw_ch {
+                    let v = if c == 0 {
+                        l
+                    } else if c == 1 {
+                        r
+                    } else {
+                        0.0
+                    };
+                    Self::write_hw_sample(raw_dma, base + c, v, bits, is_float);
+                }
+                self.phase += step;
+            }
+        }
+
+        crate::zeroize_f32_slice(&mut self.scratch);
+        total_popped
+    }
+}
+
 /// Transfers a WASAPI capture packet into `bridge` and immediately scrubs the
 /// OS packet slice before `ReleaseBuffer`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn process_wasapi_capture_packet(
     bridge: &mut SpscBridge,
@@ -88,7 +421,7 @@ pub(crate) fn process_wasapi_capture_packet(
 }
 
 /// Populates a WASAPI render packet from `bridge` (filling underruns with silence).
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn process_wasapi_render_packet(bridge: &mut SpscBridge, packet: &mut [f32]) -> usize {
     bridge.on_render_buffer(packet)
@@ -582,6 +915,31 @@ mod platform {
         buffer_frames: u32,
         actual_sample_rate: u32,
         actual_frames_per_burst: u32,
+        hw_format: HwFormat,
+    }
+
+    unsafe fn parse_waveformat(wfx: *const WAVEFORMATEX) -> HwFormat {
+        // SAFETY: Caller guarantees `wfx` points to a valid `WAVEFORMATEX` (and `WAVEFORMATEXTENSIBLE`
+        // when `wFormatTag == WAVE_FORMAT_EXTENSIBLE` and `cbSize >= 22`).
+        let base = unsafe { &*wfx };
+        let is_float = if base.wFormatTag == 3 {
+            true
+        } else if base.wFormatTag == WAVE_FORMAT_EXTENSIBLE && base.cbSize >= 22 {
+            let ext = unsafe { &*(wfx as *const WAVEFORMATEXTENSIBLE) };
+            let sub = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(ext.SubFormat)) };
+            sub.data1 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data1
+                && sub.data2 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data2
+                && sub.data3 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data3
+                && sub.data4 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.data4
+        } else {
+            false
+        };
+        HwFormat {
+            sample_rate: base.nSamplesPerSec.max(1),
+            channels: base.nChannels.max(1),
+            bits_per_sample: base.wBitsPerSample.max(8),
+            is_float,
+        }
     }
 
     fn create_device_enumerator() -> Result<ComHandle, IoError> {
@@ -603,6 +961,7 @@ mod platform {
     }
 
     #[inline]
+    #[allow(dead_code)]
     unsafe fn scrub_raw_dma_bytes(ptr: *mut u8, byte_len: usize) {
         if ptr.is_null() || byte_len == 0 {
             return;
@@ -859,6 +1218,14 @@ mod platform {
             }
         }
 
+        let hw_format = if config.exclusive_mode {
+            // SAFETY: `fallback_wfx_ptr` points to `wfx_ext`.
+            unsafe { parse_waveformat(fallback_wfx_ptr) }
+        } else {
+            // SAFETY: `shared_wfx_ptr` is valid (`mix_wfx` or `wfx_ext`).
+            unsafe { parse_waveformat(shared_wfx_ptr) }
+        };
+
         if !mix_wfx.is_null() {
             // SAFETY: `mix_wfx` was allocated by `GetMixFormat`.
             unsafe { CoTaskMemFree(mix_wfx as *const c_void) };
@@ -900,12 +1267,24 @@ mod platform {
             return Err(IoError::StreamInitFailed(svc_hr));
         }
 
+        let dir_label = match direction {
+            AudioDirection::Capture => "capture",
+            AudioDirection::Render => "render",
+        };
+        eprintln!(
+            "diam-audio wasapi {dir_label}: {} -> {} Hz {}ch",
+            hw_format.label(),
+            config.sample_rate,
+            config.channels
+        );
+
         Ok(EndpointResources {
             audio_client,
             service_client: ComHandle(service_raw),
             buffer_frames,
             actual_sample_rate: actual_rate,
             actual_frames_per_burst: actual_burst,
+            hw_format,
         })
     }
 
@@ -932,6 +1311,7 @@ mod platform {
         actual_sample_rate: std::sync::Arc<AtomicU32>,
         actual_frames_per_burst: std::sync::Arc<AtomicU32>,
         recovery_count: std::sync::Arc<AtomicU32>,
+        hw_format: HwFormat,
         _com_guard: ComInitGuard,
     }
 
@@ -992,6 +1372,7 @@ mod platform {
                     resources.actual_frames_per_burst,
                 )),
                 recovery_count: std::sync::Arc::new(AtomicU32::new(0)),
+                hw_format: resources.hw_format,
                 _com_guard: com_guard,
             })
         }
@@ -1009,9 +1390,9 @@ mod platform {
             actual_sample_rate: std::sync::Arc<AtomicU32>,
             actual_frames_per_burst: std::sync::Arc<AtomicU32>,
             recovery_count: std::sync::Arc<AtomicU32>,
+            hw_format: HwFormat,
         ) -> WorkerState {
             let _com_guard = ComInitGuard::enter_mta().ok();
-            let channels = config.channels as usize;
 
             // Elevate thread priority via MMCSS "Pro Audio" profile.
             const PRO_AUDIO_UTF16: [u16; 10] = [
@@ -1134,33 +1515,29 @@ mod platform {
                             }
 
                             if !data_ptr.is_null() && num_frames > 0 {
-                                let total_samples = (num_frames as usize).saturating_mul(channels);
-                                if (data_ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
-                                {
-                                    // SAFETY: WASAPI `GetBuffer` provides `num_frames * channels`
-                                    // contiguous 32-bit float samples until `ReleaseBuffer`.
-                                    let packet = unsafe {
-                                        core::slice::from_raw_parts_mut(
-                                            data_ptr as *mut f32,
-                                            total_samples,
-                                        )
-                                    };
-                                    let is_silent =
-                                        (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0;
-                                    let _ = process_wasapi_capture_packet(
-                                        &mut bridge,
-                                        packet,
-                                        is_silent,
-                                    );
-                                } else {
-                                    // SAFETY: Unaligned capture packet must still be scrubbed before `ReleaseBuffer`.
-                                    unsafe {
-                                        scrub_raw_dma_bytes(
-                                            data_ptr,
-                                            total_samples.saturating_mul(size_of::<f32>()),
-                                        );
-                                    }
-                                }
+                                let hw_ch = hw_format.channels as usize;
+                                let bytes_per_sample =
+                                    ((hw_format.bits_per_sample as usize) / 8).max(1);
+                                let total_bytes = (num_frames as usize)
+                                    .saturating_mul(hw_ch)
+                                    .saturating_mul(bytes_per_sample);
+                                // SAFETY: WASAPI `GetBuffer` provides `total_bytes` contiguous
+                                // bytes for `num_frames * hw_ch` samples until `ReleaseBuffer`.
+                                let raw_dma = unsafe {
+                                    core::slice::from_raw_parts_mut(data_ptr, total_bytes)
+                                };
+                                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32)) != 0;
+                                let mut adapter = WasapiStreamAdapter::new(
+                                    hw_format,
+                                    config.sample_rate,
+                                    config.channels as u16,
+                                );
+                                let _ = adapter.process_capture_bytes(
+                                    &mut bridge,
+                                    raw_dma,
+                                    num_frames as usize,
+                                    is_silent,
+                                );
                             }
 
                             // SAFETY: Releases the exact frame count acquired from `GetBuffer`.
@@ -1219,27 +1596,27 @@ mod platform {
                         if get_hr < 0 {
                             continue;
                         }
-                        if !data_ptr.is_null() {
-                            let total_samples = (frames_avail as usize).saturating_mul(channels);
-                            if (data_ptr as usize).is_multiple_of(core::mem::align_of::<f32>()) {
-                                // SAFETY: WASAPI `GetBuffer` provides `frames_avail * channels`
-                                // writable `f32` samples until `ReleaseBuffer`.
-                                let packet = unsafe {
-                                    core::slice::from_raw_parts_mut(
-                                        data_ptr as *mut f32,
-                                        total_samples,
-                                    )
-                                };
-                                let _ = process_wasapi_render_packet(&mut bridge, packet);
-                            } else {
-                                // SAFETY: Scrub unaligned render buffer before `ReleaseBuffer`.
-                                unsafe {
-                                    scrub_raw_dma_bytes(
-                                        data_ptr,
-                                        total_samples.saturating_mul(size_of::<f32>()),
-                                    );
-                                }
-                            }
+                        if !data_ptr.is_null() && frames_avail > 0 {
+                            let hw_ch = hw_format.channels as usize;
+                            let bytes_per_sample =
+                                ((hw_format.bits_per_sample as usize) / 8).max(1);
+                            let total_bytes = (frames_avail as usize)
+                                .saturating_mul(hw_ch)
+                                .saturating_mul(bytes_per_sample);
+                            // SAFETY: WASAPI `GetBuffer` provides `total_bytes` writable bytes
+                            // for `frames_avail * hw_ch` samples until `ReleaseBuffer`.
+                            let raw_dma =
+                                unsafe { core::slice::from_raw_parts_mut(data_ptr, total_bytes) };
+                            let mut adapter = WasapiStreamAdapter::new(
+                                hw_format,
+                                config.sample_rate,
+                                config.channels as u16,
+                            );
+                            let _ = adapter.process_render_bytes(
+                                &mut bridge,
+                                raw_dma,
+                                frames_avail as usize,
+                            );
                         }
                         // SAFETY: Releases the exact frame count acquired from `GetBuffer`.
                         let rel_hr = unsafe {
@@ -1304,6 +1681,7 @@ mod platform {
 
             let config = self.config;
             let buffer_frames = self.buffer_frames;
+            let hw_format = self.hw_format;
             let handle = std::thread::Builder::new()
                 .name("diam-wasapi-rt".to_string())
                 .spawn(move || {
@@ -1319,6 +1697,7 @@ mod platform {
                         actual_sample_rate,
                         actual_frames_per_burst,
                         recovery_count,
+                        hw_format,
                     )
                 })
                 .map_err(|_| {
@@ -1758,6 +2137,136 @@ mod tests {
             assert!(!reconnect_requested.load(Ordering::Acquire));
 
             assert_eq!((vtbl.base.release)(client_ptr), 0);
+        }
+    }
+
+    fn estimate_freq_hz(samples: &[f32], sample_rate: u32) -> f64 {
+        let mut crossings = 0usize;
+        for w in samples.windows(2) {
+            if w[0] <= 0.0 && w[1] > 0.0 {
+                crossings += 1;
+            }
+        }
+        (crossings as f64) * (sample_rate as f64) / (samples.len() as f64)
+    }
+
+    #[test]
+    fn wasapi_stereo_48k_capture_downmixes_to_exact_48k_mono_frequency() {
+        let mut arena = diam_audio_core::arena::ArenaPool::new().unwrap();
+        let ring = SpscRingBuffer::with_capacity_in_arena(&mut arena, 32_768).unwrap();
+        let (prod, mut cons) = ring.split();
+        let mut bridge = SpscBridge::capture(prod);
+
+        let hw = HwFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            is_float: true,
+        };
+        let mut adapter = WasapiStreamAdapter::new(hw, 48_000, 1);
+
+        let frames = 24_000usize;
+        let mut raw_dma = vec![0_u8; frames * 2 * 4];
+        for i in 0..frames {
+            let s = 0.5_f32 * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / 48_000.0).sin();
+            let bytes = s.to_le_bytes();
+            let off = i * 8;
+            raw_dma[off..off + 4].copy_from_slice(&bytes);
+            raw_dma[off + 4..off + 8].copy_from_slice(&bytes);
+        }
+
+        let pushed = adapter.process_capture_bytes(&mut bridge, &mut raw_dma, frames, false);
+        assert_eq!(pushed, frames);
+        assert!(raw_dma.iter().all(|&b| b == 0), "raw DMA must be scrubbed");
+
+        let mut mono = vec![0.0_f32; frames];
+        assert_eq!(cons.pop_slice(&mut mono), frames);
+        let freq = estimate_freq_hz(&mono[2_400..], 48_000);
+        assert!(
+            (freq - 1_000.0).abs() < 3.0,
+            "expected ~1000 Hz, got {freq:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn wasapi_44k1_and_96k_capture_resample_cleanly_to_48k() {
+        for &(hw_rate, hw_ch) in &[(44_100_u32, 2_u16), (96_000_u32, 2_u16)] {
+            let mut arena = diam_audio_core::arena::ArenaPool::new().unwrap();
+            let ring = SpscRingBuffer::with_capacity_in_arena(&mut arena, 32_768).unwrap();
+            let (prod, mut cons) = ring.split();
+            let mut bridge = SpscBridge::capture(prod);
+
+            let hw = HwFormat {
+                sample_rate: hw_rate,
+                channels: hw_ch,
+                bits_per_sample: 32,
+                is_float: true,
+            };
+            let mut adapter = WasapiStreamAdapter::new(hw, 48_000, 1);
+
+            let hw_frames = (hw_rate as usize) / 2; // 0.5 s
+            let mut raw_dma = vec![0_u8; hw_frames * (hw_ch as usize) * 4];
+            for i in 0..hw_frames {
+                let s = 0.5_f32
+                    * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / (hw_rate as f32)).sin();
+                let bytes = s.to_le_bytes();
+                let off = i * (hw_ch as usize) * 4;
+                raw_dma[off..off + 4].copy_from_slice(&bytes);
+                raw_dma[off + 4..off + 8].copy_from_slice(&bytes);
+            }
+
+            let pushed = adapter.process_capture_bytes(&mut bridge, &mut raw_dma, hw_frames, false);
+            assert!(
+                pushed > 23_000 && pushed < 25_000,
+                "unexpected resampled count {pushed}"
+            );
+
+            let mut mono = vec![0.0_f32; pushed];
+            assert_eq!(cons.pop_slice(&mut mono), pushed);
+            let freq = estimate_freq_hz(&mono[2_400..], 48_000);
+            assert!(
+                (freq - 1_000.0).abs() < 1.0,
+                "rate={hw_rate}: expected 1000 Hz +/- 1 Hz, got {freq:.2} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn wasapi_mono_render_upmixes_to_stereo_44k1_and_48k_without_clipping() {
+        for &hw_rate in &[44_100_u32, 48_000_u32] {
+            let mut arena = diam_audio_core::arena::ArenaPool::new().unwrap();
+            let ring = SpscRingBuffer::with_capacity_in_arena(&mut arena, 32_768).unwrap();
+            let (mut prod, cons) = ring.split();
+            let mut bridge = SpscBridge::render(cons);
+
+            let in_frames = 24_000usize;
+            let mut mono_in = vec![0.0_f32; in_frames];
+            for (i, s) in mono_in.iter_mut().enumerate() {
+                *s =
+                    0.4_f32 * (2.0 * core::f32::consts::PI * 1_000.0 * (i as f32) / 48_000.0).sin();
+            }
+            assert_eq!(prod.push_slice(&mono_in), in_frames);
+
+            let hw = HwFormat {
+                sample_rate: hw_rate,
+                channels: 2,
+                bits_per_sample: 32,
+                is_float: true,
+            };
+            let mut adapter = WasapiStreamAdapter::new(hw, 48_000, 1);
+
+            let out_frames = (hw_rate as usize) / 4; // 0.25 s
+            let mut raw_dma = vec![0_u8; out_frames * 2 * 4];
+            let popped = adapter.process_render_bytes(&mut bridge, &mut raw_dma, out_frames);
+            assert!(popped > 0);
+
+            for i in 0..out_frames {
+                let off = i * 8;
+                let l = f32::from_le_bytes(raw_dma[off..off + 4].try_into().unwrap());
+                let r = f32::from_le_bytes(raw_dma[off + 4..off + 8].try_into().unwrap());
+                assert!((l - r).abs() < 1.0e-6);
+                assert!(l.is_finite() && l.abs() <= 1.0);
+            }
         }
     }
 }
