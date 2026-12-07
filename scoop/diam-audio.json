@@ -1,12 +1,12 @@
 {
-    "version": "0.1.0",
+    "version": "0.1.1",
     "description": "Zero-dependency, memory-safe real-time voice DSP & constant-size Opus engine in pure Rust",
     "homepage": "https://github.com/DiamTek/diam-audio-core",
     "license": "LGPL-3.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/DiamTek/diam-audio-core/releases/download/v0.1.0/diam-audio-v0.1.0-windows-x86_64.zip",
-            "hash": "df4a2e08dcc18db2f555c15da26bee8fa0a8918ab17bcc4ed0756af638144e5a"
+            "url": "https://github.com/DiamTek/diam-audio-core/releases/download/v0.1.1/diam-audio-v0.1.1-windows-x86_64.zip",
+            "hash": "38b5aa62b1e7227c62d6477d769c3d2f824c6a7b3e936ae49614b2c13504df3f"
         }
     },
     "bin": "diam-audio.exe",
