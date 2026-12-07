@@ -73,6 +73,7 @@ pub fn choose_wasapi_exclusive_period_hns(
 }
 
 /// Hardware endpoint format discovered via `IAudioClient::GetMixFormat`.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HwFormat {
     pub sample_rate: u32,
@@ -81,6 +82,7 @@ pub struct HwFormat {
     pub is_float: bool,
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl HwFormat {
     /// Returns a concise human-readable label (e.g. `48000 Hz 2ch f32`).
     pub fn label(&self) -> String {
@@ -96,6 +98,7 @@ impl HwFormat {
 }
 
 /// Zero-allocation 4-point cubic Hermite (Catmull-Rom) interpolator state for up to 2 channels.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct WasapiStreamAdapter {
     hw_format: HwFormat,
@@ -109,6 +112,7 @@ pub(crate) struct WasapiStreamAdapter {
     scratch: [f32; 2048],
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl WasapiStreamAdapter {
     pub(crate) fn new(hw_format: HwFormat, cfg_rate: u32, cfg_channels: u16) -> Self {
         Self {
