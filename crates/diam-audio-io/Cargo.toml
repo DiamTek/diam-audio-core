@@ -19,7 +19,7 @@ io-wasapi = []
 io-pipewire = []
 
 [dependencies]
-diam-audio-core = { path = "../diam-audio-core", version = "0.1.0" }
+diam-audio-core = { path = "../diam-audio-core", version = "0.1.1" }
 zeroize.workspace = true
 thiserror.workspace = true
 

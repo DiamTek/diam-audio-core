@@ -271,7 +271,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "diam-audio-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "diam-audio-codec",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "diam-audio-codec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libm",
  "rustfft",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "diam-audio-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "diam-audio-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "diam-audio-codec",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "diam-audio-io"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "diam-audio-core",
  "libc",

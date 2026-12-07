@@ -13,7 +13,7 @@ categories = ["multimedia::audio", "no-std", "embedded", "cryptography", "concur
 include = ["src/**", "tests/**", "benches/**", "weights/diam_ns_gru_int8.bin", "README.md", "LICENSE", "Cargo.toml"]
 
 [dependencies]
-diam-audio-codec = { path = "../diam-audio-codec", version = "0.1.0" }
+diam-audio-codec = { path = "../diam-audio-codec", version = "0.1.1" }
 zeroize.workspace = true
 libm.workspace = true
 rustfft.workspace = true
