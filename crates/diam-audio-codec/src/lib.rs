@@ -373,7 +373,7 @@ fn decode_planar_parts(
             if toc.is_hybrid() {
                 let (silk_slice, celt_slice, silk_budget) = hybrid_split(payload)?;
                 let mut silk_dec = RangeDecoder::new(silk_slice);
-                let max_bits = (silk_budget as u32) * 8 - 8;
+                let max_bits = (silk_budget as u32).saturating_mul(8).saturating_sub(8);
                 silk.decode_lowband(&mut silk_dec, &mut silk_tmp[..n], max_bits)?;
                 celt.decode_planar(celt_slice, ch0, ch1.as_deref_mut())?;
                 for i in 0..n {

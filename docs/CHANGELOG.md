@@ -5,6 +5,15 @@ All notable changes to `diam-audio-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+- `diam-audio-codec`: Prevent integer underflow panic in `decode_planar_parts` when `silk_budget == 0` on malformed hybrid packets.
+- `diam-audio-cli`: Align internal workspace dependency versions (`diam-audio-core`, `diam-audio-codec`, `diam-audio-io`) with the workspace release version (`0.1.2`).
+
+### Changed
+- Added `documentation = "https://docs.rs/<crate-name>"` metadata to `diam-audio-core`, `diam-audio-codec`, `diam-audio-io`, and `diam-audio-cli`.
+
 ## [0.1.1] - 2026-12-07
 
 ### Changed

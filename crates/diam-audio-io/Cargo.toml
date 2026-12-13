@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/diam-audio-io"
 authors.workspace = true
 description = "Zero-dependency, memory-safe real-time voice DSP & constant-size Opus engine in pure Rust (OS audio I/O)"
 readme = "README.md"
@@ -19,7 +20,7 @@ io-wasapi = []
 io-pipewire = []
 
 [dependencies]
-diam-audio-core = { path = "../diam-audio-core", version = "0.1.1" }
+diam-audio-core = { path = "../diam-audio-core", version = "0.1.2" }
 zeroize.workspace = true
 thiserror.workspace = true
 
