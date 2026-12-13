@@ -12,7 +12,7 @@ jobs:
     name: Linux x86_64 (Nightly + Stable Compat)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt, rust-src
@@ -87,7 +87,7 @@ jobs:
     name: Windows x86_64 MSVC (Nightly)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy
@@ -123,7 +123,7 @@ jobs:
     name: macOS Apple Silicon NEON (Nightly)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
       - name: Core, Codec & FFI Release Suite (NEON)
         id: neon_tests
@@ -148,7 +148,7 @@ jobs:
     name: Android & GrapheneOS Targets (Nightly)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
         with:
           targets: aarch64-linux-android, armv7-linux-androideabi
@@ -189,7 +189,7 @@ jobs:
     name: Embedded Wasm32 no_std (Nightly)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
         with:
           targets: wasm32-unknown-unknown
@@ -211,7 +211,7 @@ jobs:
     name: Miri UB & AddressSanitizer Gate (Nightly)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src

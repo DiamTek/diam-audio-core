@@ -5,6 +5,12 @@ All notable changes to `diam-audio-core` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-13
+
+### Changed
+- Pinned `actions/checkout` to `v7.0.1` (`3d3c42e5aac5ba805825da76410c181273ba90b1`) across `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+- Updated `.github/workflows/release.yml` default and fallback version to `0.1.2`.
+
 ## [0.1.2] - 2026-12-13
 
 ### Fixed

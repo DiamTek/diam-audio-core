@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag to build and release (e.g. 0.1.0)'
+        description: 'Version tag to build and release (e.g. 0.1.2)'
         required: false
-        default: '0.1.0'
+        default: '0.1.2'
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -49,7 +49,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v?([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?)$') {
               $ver = $matches[1]
           } elseif (-not $ver) {
-              $ver = "0.1.0"
+              $ver = "0.1.2"
           } else {
               $ver = $ver.TrimStart('v')
           }
